@@ -31,6 +31,12 @@ describe('VISTAAR — Production Authentication & Error Normalization Engine', (
     assert.ok(normalizeAuthError(error2).includes('verification email'));
   });
 
+  it('2b. Correctly maps "Error sending recovery email" to password recovery SMTP guidance', () => {
+    const error = { status: 500, message: 'Error sending recovery email' };
+    const normalized = normalizeAuthError(error);
+    assert.ok(normalized.includes('password recovery email') && normalized.includes('SMTP'));
+  });
+
   it('3. Correctly maps Rate Limiting (429 and over_email_send_rate_limit)', () => {
     const err429 = { status: 429, message: 'Too many requests' };
     assert.ok(normalizeAuthError(err429).includes('Too many verification attempts'));

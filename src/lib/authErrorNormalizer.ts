@@ -39,6 +39,8 @@ export function normalizeAuthError(error: any): string {
     code === 'email_provider_disabled' ||
     lowerMsg.includes('error sending confirmation email') ||
     lowerMsg.includes('error sending confirmation mail') ||
+    lowerMsg.includes('error sending recovery email') ||
+    lowerMsg.includes('recovery email') ||
     lowerMsg.includes('confirmation email') ||
     lowerMsg.includes('confirmation mail') ||
     lowerMsg.includes('email_provider_error') ||
@@ -47,6 +49,9 @@ export function normalizeAuthError(error: any): string {
     lowerMsg.includes('error sending magic link') ||
     msg.includes('SMTP')
   ) {
+    if (lowerMsg.includes('recovery email') || lowerMsg.includes('password reset')) {
+      return "Unable to deliver password recovery email. Please verify that your Supabase Custom SMTP settings are configured in the Supabase Dashboard (Authentication -> Email Settings) or try again shortly.";
+    }
     return "Unable to deliver verification email. Please verify that your Supabase Custom SMTP settings are configured in the Supabase Dashboard (Authentication -> Email Settings) or try again shortly.";
   }
 

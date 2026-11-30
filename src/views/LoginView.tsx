@@ -356,12 +356,17 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
   const handleRequestForgot = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setForgotMessage(null);
     setLoading(true);
 
     const res = await auth.requestPasswordReset(forgotEmail);
     setLoading(false);
 
-    setForgotMessage(res.message);
+    if (res.success) {
+      setForgotMessage(res.message);
+    } else {
+      setError(res.message);
+    }
   };
 
   // Execute Password Reset with Token/Session

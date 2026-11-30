@@ -979,16 +979,38 @@ export class SupabaseAuthService {
     }
 
     // ------------------------------------------------------------
-    // 3. Static Demo / Legacy mappings
+    // 3. AUTHORITATIVE SECURITY DEFINER RPC RESOLUTION
+    // Works universally across Web, Windows Desktop (Tauri), and Mobile (Capacitor)
     // ------------------------------------------------------------
-    if (normalizedId === 'VST-00001') return 'admin@vistaar.com';
-    if (normalizedId === 'VST-00002') return 'priya@vistaar.com';
+    if (isSupabaseConfigured()) {
+      try {
+        const { data: rpcEmail, error: rpcError } = await supabase.rpc(
+          'get_email_by_employee_id',
+          {
+            p_employee_id: cleanId,
+            p_workspace_id: targetWs || null,
+          }
+        );
+
+        if (!rpcError && rpcEmail) {
+          console.log(
+            '[EMPLOYEE_ID_RESOLUTION] Authoritative RPC resolved employee ID:',
+            cleanId,
+            '->',
+            rpcEmail
+          );
+          return String(rpcEmail).trim().toLowerCase();
+        }
+      } catch (error) {
+        console.warn('[EMPLOYEE_ID_RESOLUTION] Authoritative RPC exception:', error);
+      }
+    }
 
     // ------------------------------------------------------------
-    // 4. AUTHORITATIVE SERVER-SIDE EMPLOYEE ID RESOLUTION
+    // 4. Server-Side Dev Middleware Resolution (/api/resolve-employee-id)
     // ------------------------------------------------------------
     const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
-    if (isSupabaseConfigured() && origin) {
+    if (isSupabaseConfigured() && origin && !origin.startsWith('tauri:') && !origin.includes('tauri.localhost') && !origin.startsWith('capacitor:')) {
       try {
         const response = await fetch(`${origin}/api/resolve-employee-id`, {
           method: 'POST',
@@ -1010,7 +1032,7 @@ export class SupabaseAuthService {
                 return null;
               }
               console.log(
-                '[EMPLOYEE_ID_RESOLUTION] Resolved employee ID:',
+                '[EMPLOYEE_ID_RESOLUTION] Server API resolved employee ID:',
                 cleanId,
                 '->',
                 result.email
@@ -1025,31 +1047,10 @@ export class SupabaseAuthService {
     }
 
     // ------------------------------------------------------------
-    // 5. Direct SECURITY DEFINER RPC fallback
+    // 5. Offline Demo / Mock mappings (Only if not found in database)
     // ------------------------------------------------------------
-    if (isSupabaseConfigured()) {
-      try {
-        const { data: rpcEmail, error: rpcError } = await supabase.rpc(
-          'get_email_by_employee_id',
-          {
-            p_employee_id: cleanId,
-            p_workspace_id: targetWs || null,
-          }
-        );
-
-        if (!rpcError && rpcEmail) {
-          console.log(
-            '[EMPLOYEE_ID_RESOLUTION] RPC resolved employee ID:',
-            cleanId,
-            '->',
-            rpcEmail
-          );
-          return String(rpcEmail).trim().toLowerCase();
-        }
-      } catch (error) {
-        console.warn('[EMPLOYEE_ID_RESOLUTION] RPC exception:', error);
-      }
-    }
+    if (normalizedId === 'VST-DEMO-001') return 'admin@vistaar.com';
+    if (normalizedId === 'VST-DEMO-002') return 'priya@vistaar.com';
 
     // ------------------------------------------------------------
     // 6. Local database fallback
@@ -1950,16 +1951,36 @@ export class SupabaseAuthService {
     const genericMessage = 'If an account exists for this email, password-reset instructions will be sent.';
 
     if (!email || !validateEmailFormat(email)) {
-      return { success: true, message: genericMessage };
+      return { success: false, message: 'Please enter a valid email address.' };
     }
 
     try {
-      const targetOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173';
-      await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+      const cleanEmail = email.trim().toLowerCase();
+      let targetOrigin = 'http://localhost:3000';
+      if (typeof window !== 'undefined' && window.location?.origin) {
+        const orig = window.location.origin;
+        if (!orig.includes('localhost:3000') && !orig.startsWith('tauri:') && !orig.includes('tauri.localhost') && !orig.startsWith('capacitor:')) {
+          targetOrigin = orig;
+        }
+      }
+
+      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
         redirectTo: `${targetOrigin}/reset-password`,
       });
-    } catch (e) {
-      // Intentionally log silently and return generic message
+
+      if (error) {
+        console.warn('[AUTH] Password reset request returned error:', error);
+        return {
+          success: false,
+          message: normalizeAuthError(error),
+        };
+      }
+    } catch (e: any) {
+      console.warn('[AUTH] Password reset request exception:', e);
+      return {
+        success: false,
+        message: normalizeAuthError(e),
+      };
     }
 
     return { success: true, message: genericMessage };
