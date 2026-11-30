@@ -1,4 +1,9 @@
-$sourceExe = "D:\Project\vistaar-main\vistaar-main\src-tauri\target\release\bundle\nsis\VISTAAR_1.0.1_x64-setup.exe"
+$candidateExes = @(
+    "D:\Project\vistaar-main\vistaar-main\src-tauri\target\x86_64-pc-windows-gnullvm\release\bundle\nsis\VISTAAR_1.0.1_x64-setup.exe",
+    "D:\Project\vistaar-main\vistaar-main\src-tauri\target\release\bundle\nsis\VISTAAR_1.0.1_x64-setup.exe"
+)
+$sourceExe = $candidateExes | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTime } -Descending | Select-Object -First 1
+
 $sourceApk = "D:\Project\vistaar-main\vistaar-main\android\app\build\outputs\apk\debug\app-debug.apk"
 
 $repoRelease = "D:\Project\vistaar-main\vistaar-main\release"
