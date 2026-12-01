@@ -1,4 +1,10 @@
 import type { Product } from '../types/index.ts';
+import {
+  calculateStockDeductionQuantity,
+  calculateConvertedUnitPrice,
+  formatDisplayUnit,
+  roundQuantity,
+} from './unitConversion.ts';
 
 /**
  * Get display name for a product across different schema variations
@@ -153,3 +159,231 @@ export const filterValidLineItems = <T = any>(items: T[] | undefined | null): T[
   if (!Array.isArray(items)) return [];
   return items.filter((item) => !isEmptyLineItem(item));
 };
+
+export interface CartSelectionLineItem {
+  itemType?: 'product' | 'custom';
+  productId?: string;
+  productName: string;
+  description?: string;
+  partNumber?: string;
+  sku?: string;
+  unit?: string;
+  inventoryUnit?: string;
+  quantity: number;
+  sellingPrice: number;
+  defaultSellingPrice?: number;
+  taxPercent: number;
+  discountAmount?: number;
+  availableStock?: number;
+}
+
+export interface ProductCartApplyOptions {
+  rowIndex?: number;
+  isInvoiceTaxEnabled?: boolean;
+  enforceStockCap?: boolean;
+  requestedQuantity?: number;
+  requestedUnit?: string;
+}
+
+export interface ProductCartApplyResult<T extends CartSelectionLineItem> {
+  items: T[];
+  action: 'incremented' | 'added' | 'rejected_out_of_stock' | 'rejected_insufficient_stock';
+  targetIndex: number;
+  newQuantity: number;
+  availableStock: number;
+}
+
+/**
+ * Shared pure state transition for adding or incrementing a catalog product
+ * into POS / Invoice line items while preserving stock and selling price logic.
+ */
+export function applyProductSelectionToLineItems<T extends CartSelectionLineItem>(
+  currentItems: T[],
+  product: Product,
+  options: ProductCartApplyOptions = {}
+): ProductCartApplyResult<T> {
+  const {
+    rowIndex,
+    isInvoiceTaxEnabled = false,
+    enforceStockCap = false,
+    requestedQuantity,
+    requestedUnit,
+  } = options;
+
+  const items = Array.isArray(currentItems) ? [...currentItems] : [];
+  const displayName = getProductDisplayName(product);
+  const partNo = getProductPartNumber(product);
+  const sellPrice = getProductSellingPrice(product);
+  const taxRate = isInvoiceTaxEnabled ? getProductTaxRate(product) : 0;
+  const stock = getProductStock(product);
+  const inventoryUnit = formatDisplayUnit(product.unit || 'Piece');
+  const targetUnit = requestedUnit ? formatDisplayUnit(requestedUnit) : inventoryUnit;
+
+  const existingIndex = items.findIndex(
+    (item, idx) => idx !== rowIndex && item.productId && item.productId === product.id && (!requestedUnit || formatDisplayUnit(item.unit || inventoryUnit) === targetUnit)
+  );
+
+  if (existingIndex > -1) {
+    const existing = items[existingIndex];
+    const requestedIncrement =
+      requestedQuantity !== undefined && requestedQuantity > 0
+        ? requestedQuantity
+        : rowIndex !== undefined && items[rowIndex] && items[rowIndex].quantity > 0
+        ? items[rowIndex].quantity
+        : 1;
+    const nextQty = roundQuantity((existing.quantity || 0) + requestedIncrement, 4);
+    const activeUnit = existing.unit || inventoryUnit;
+    const baseInvUnit = existing.inventoryUnit || inventoryUnit;
+    const otherRowsDeducted = items.reduce((sum, item, idx) => {
+      if (idx === existingIndex || item.productId !== product.id) return sum;
+      return sum + calculateStockDeductionQuantity(item.quantity, item.unit || baseInvUnit, baseInvUnit);
+    }, 0);
+    const requiredStock = roundQuantity(
+      otherRowsDeducted + calculateStockDeductionQuantity(nextQty, activeUnit, baseInvUnit),
+      4
+    );
+
+    if (enforceStockCap) {
+      if (stock <= 0) {
+        return {
+          items,
+          action: 'rejected_out_of_stock',
+          targetIndex: existingIndex,
+          newQuantity: existing.quantity || 0,
+          availableStock: stock,
+        };
+      }
+      if (requiredStock > stock) {
+        return {
+          items,
+          action: 'rejected_insufficient_stock',
+          targetIndex: existingIndex,
+          newQuantity: existing.quantity || 0,
+          availableStock: stock,
+        };
+      }
+    }
+
+    items[existingIndex] = {
+      ...existing,
+      inventoryUnit: baseInvUnit,
+      defaultSellingPrice: existing.defaultSellingPrice ?? sellPrice,
+      quantity: nextQty,
+      availableStock: stock,
+    };
+
+    if (
+      rowIndex !== undefined &&
+      items[rowIndex] &&
+      !items[rowIndex].productId &&
+      items[rowIndex].itemType !== 'custom'
+    ) {
+      items.splice(rowIndex, 1);
+    }
+
+    return {
+      items,
+      action: 'incremented',
+      targetIndex: existingIndex,
+      newQuantity: nextQty,
+      availableStock: stock,
+    };
+  }
+
+  const targetIdx =
+    rowIndex !== undefined && rowIndex >= 0 && rowIndex < items.length
+      ? rowIndex
+      : items.findIndex((i) => isEmptyLineItem(i));
+
+  const existingRow = targetIdx > -1 ? items[targetIdx] : undefined;
+  const qty =
+    requestedQuantity !== undefined && requestedQuantity > 0
+      ? roundQuantity(requestedQuantity, 4)
+      : existingRow?.quantity && existingRow.quantity > 0
+      ? existingRow.quantity
+      : 1;
+  const convertedUnitPrice = calculateConvertedUnitPrice(sellPrice, inventoryUnit, targetUnit);
+  const existingProductRowsDeducted = items.reduce((sum, item, idx) => {
+    if (idx === targetIdx || item.productId !== product.id) return sum;
+    return sum + calculateStockDeductionQuantity(item.quantity, item.unit || inventoryUnit, inventoryUnit);
+  }, 0);
+  const requiredBaseStock = roundQuantity(
+    existingProductRowsDeducted + calculateStockDeductionQuantity(qty, targetUnit, inventoryUnit),
+    4
+  );
+
+  if (enforceStockCap) {
+    if (stock <= 0) {
+      return {
+        items,
+        action: 'rejected_out_of_stock',
+        targetIndex: -1,
+        newQuantity: 0,
+        availableStock: stock,
+      };
+    }
+    if (requiredBaseStock > stock) {
+      return {
+        items,
+        action: 'rejected_insufficient_stock',
+        targetIndex: -1,
+        newQuantity: 0,
+        availableStock: stock,
+      };
+    }
+  }
+
+  if (targetIdx > -1) {
+    items[targetIdx] = {
+      ...existingRow,
+      itemType: 'product',
+      productId: product.id,
+      productName: displayName,
+      description: undefined,
+      partNumber: partNo,
+      sku: product.sku || '',
+      unit: targetUnit,
+      inventoryUnit,
+      quantity: qty,
+      sellingPrice: convertedUnitPrice,
+      defaultSellingPrice: sellPrice,
+      taxPercent: taxRate,
+      discountAmount: existingRow?.discountAmount ?? 0,
+      availableStock: stock,
+    } as T;
+
+    return {
+      items,
+      action: 'added',
+      targetIndex: targetIdx,
+      newQuantity: qty,
+      availableStock: stock,
+    };
+  }
+
+  const newRow: CartSelectionLineItem = {
+    itemType: 'product',
+    productId: product.id,
+    productName: displayName,
+    description: undefined,
+    partNumber: partNo,
+    sku: product.sku || '',
+    unit: targetUnit,
+    inventoryUnit,
+    quantity: qty,
+    sellingPrice: convertedUnitPrice,
+    defaultSellingPrice: sellPrice,
+    taxPercent: taxRate,
+    discountAmount: 0,
+    availableStock: stock,
+  };
+  items.push(newRow as T);
+
+  return {
+    items,
+    action: 'added',
+    targetIndex: items.length - 1,
+    newQuantity: 1,
+    availableStock: stock,
+  };
+}

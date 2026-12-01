@@ -81,12 +81,12 @@ export const BranchSwitcher: React.FC<BranchSwitcherProps> = ({
     }
     return (
       <div
-        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 text-xs font-semibold select-none ${className}`}
-        title="Assigned Operating Location (Locked to your assigned branch)"
+        className={`h-9 flex items-center gap-1.5 px-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 text-xs font-semibold select-none max-w-[135px] xl:max-w-[160px] ${className}`}
+        title={`Assigned Operating Location: ${currentBranch?.branchName || 'Assigned Branch'} (Locked)`}
       >
         <CurrentIcon className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-        <span className="truncate max-w-[105px] xl:max-w-[135px]">{currentBranch?.branchName || 'Assigned Branch'}</span>
-        <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono hidden xl:inline">
+        <span className="truncate min-w-0">{currentBranch?.branchName || 'Assigned Branch'}</span>
+        <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono hidden 2xl:inline shrink-0">
           {currentBranch?.branchCode}
         </span>
         <Lock className="w-3 h-3 text-slate-400 shrink-0 ml-0.5" />
@@ -125,30 +125,26 @@ export const BranchSwitcher: React.FC<BranchSwitcherProps> = ({
     );
   }
 
-  // Desktop Header variant for owner
+  // Desktop Header variant for owner — compact single-line pill to prevent header crowding
   return (
     <div className={`relative ${className}`} ref={dropdownRef}>
       <button
         type="button"
         onClick={() => setIsOpen(!isOpen)}
-        className="flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 hover:border-blue-300 dark:hover:border-blue-700 transition-all text-xs font-semibold shadow-2xs cursor-pointer group"
-        title="Switch Operating Branch (Owner Access)"
+        className="h-9 flex items-center gap-1.5 px-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 hover:border-blue-300 dark:hover:border-blue-700 transition-all text-xs font-semibold shadow-2xs cursor-pointer group max-w-[140px] xl:max-w-[165px]"
+        title={`Branch / Location: ${isAllBranchesSelected ? 'All Branches' : currentBranch?.branchName || 'Select Branch'} (Switch Operating Branch)`}
+        aria-label="Switch Branch / Location"
       >
-        <div className="w-6 h-6 rounded-lg bg-blue-100/80 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+        <div className="w-5 h-5 rounded-md bg-blue-100/80 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
           <CurrentIcon className="w-3.5 h-3.5" />
         </div>
 
-        <div className="flex flex-col text-left">
-          <span className="text-[9px] text-slate-400 dark:text-slate-500 font-medium uppercase tracking-wider leading-none">
-            Branch / Location
-          </span>
-          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 leading-tight truncate max-w-[110px] xl:max-w-[150px]">
-            {isAllBranchesSelected ? 'All Branches' : currentBranch?.branchName || 'Select Branch'}
-          </span>
-        </div>
+        <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate min-w-0">
+          {isAllBranchesSelected ? 'All Branches' : currentBranch?.branchName || 'Select Branch'}
+        </span>
 
         <ChevronDown
-          className={`w-3.5 h-3.5 text-slate-400 group-hover:text-slate-600 dark:group-hover:text-slate-300 transition-transform ${
+          className={`w-3.5 h-3.5 text-slate-400 group-hover:text-slate-600 dark:group-hover:text-slate-300 transition-transform shrink-0 ${
             isOpen ? 'rotate-180' : ''
           }`}
         />

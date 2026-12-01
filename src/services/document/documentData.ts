@@ -438,16 +438,19 @@ export function counterSaleToInvoice(sale: CounterSale): Invoice {
     const taxPercent = Number(item.taxPercent) || 0;
     const taxAmount = Number(item.taxAmount) || 0;
     const discountAmount = Number(item.discountAmount) || 0;
-    const amount = Number(item.amount) || (qty * rate + taxAmount - discountAmount);
+    const amount = item.amount !== undefined && item.amount !== null
+      ? Number(item.amount)
+      : Math.max(0, qty * rate - discountAmount) + taxAmount;
+    const isCustom = item.itemType === 'custom' || !item.productId;
     return {
       id: item.id || `cs-item-${idx + 1}`,
       branchId: sale.branchId,
-      itemType: 'product',
-      productId: item.productId,
+      itemType: isCustom ? 'custom' : 'product',
+      productId: item.productId || undefined,
       productName: item.productNameSnapshot || item.productName || item.name || 'Product',
       partNumber: item.partNumberSnapshot || item.partNumber || item.productCode || '',
       sku: item.sku || '',
-      unit: item.unit || 'Pcs',
+      unit: item.unit || 'Piece',
       quantity: qty,
       buyPrice: Number(item.buyPriceSnapshot || item.buyPrice || 0),
       sellingPrice: rate,
@@ -457,6 +460,8 @@ export function counterSaleToInvoice(sale: CounterSale): Invoice {
       total: amount,
     };
   });
+
+  const computedTaxTotal = items.reduce((sum, i) => sum + (Number(i.taxAmount) || 0), 0);
 
   const payments: Payment[] = [];
   if (amountReceived > 0 && status !== 'Cancelled') {
@@ -499,7 +504,7 @@ export function counterSaleToInvoice(sale: CounterSale): Invoice {
     items,
     subtotal: Number(sale.subtotal) || finalTotal,
     discountTotal: Number(sale.discountAmount) || 0,
-    taxTotal: Number(sale.taxAmount) || 0,
+    taxTotal: Number(sale.taxAmount) || computedTaxTotal,
     grandTotal: finalTotal,
     paidAmount: amountReceived,
     balanceAmount: balanceAmount,

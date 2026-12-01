@@ -91,8 +91,16 @@ export function categorizeSupabaseError(error: any): CategorizedError {
     };
   }
 
-  // 4. PostgreSQL Unique Constraint Violation (23505) - Duplicate Part Number / Code
+  // 4. PostgreSQL Unique Constraint Violation (23505) - Duplicate Barcode / Part Number / Code
   if (code === '23505' || msg.includes('duplicate key')) {
+    const rawCombined = `${msg} ${details}`.toLowerCase();
+    if (rawCombined.includes('barcode')) {
+      return {
+        category: 'CONSTRAINT_ERROR',
+        userMessage: 'Duplicate Barcode: Another active product in this workspace already uses this barcode.',
+        technicalDetails: tech,
+      };
+    }
     return {
       category: 'CONSTRAINT_ERROR',
       userMessage: 'Duplicate Product: A product with this Part Number, Product Code, or SKU already exists.',

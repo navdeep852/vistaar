@@ -59,9 +59,12 @@ export class CounterSaleService {
     try {
       for (const item of items) {
         const productId = item.productId || item.product_id;
-        const quantity = Math.abs(Number(item.quantity) || 0);
+        const itemType = item.itemType || item.item_type || (productId ? 'product' : 'custom');
+        const quantity = Math.abs(
+          Number(item.stockQuantityDeducted ?? item.stock_quantity_deducted ?? item.quantity) || 0
+        );
 
-        if (!productId || quantity <= 0) continue;
+        if (!productId || itemType === 'custom' || quantity <= 0) continue;
 
         // 1. Update local store state for instant UI sync
         store.adjustStock(productId, 'Sale', -quantity, `Counter Sale #${invoiceNumber}`, invoiceNumber, branchId);
@@ -220,9 +223,12 @@ export class CounterSaleService {
 
       for (const item of items) {
         const productId = item.product_id || item.productId;
-        const quantity = Math.abs(Number(item.quantity) || 0);
+        const itemType = item.item_type || item.itemType || (productId ? 'product' : 'custom');
+        const quantity = Math.abs(
+          Number(item.stock_quantity_deducted ?? item.stockQuantityDeducted ?? item.quantity) || 0
+        );
 
-        if (!productId || quantity <= 0) continue;
+        if (!productId || itemType === 'custom' || quantity <= 0) continue;
 
         // Restore in local store
         store.adjustStock(productId, 'Sales Return', quantity, `Cancelled Counter Sale #${invoiceNumber}`, invoiceNumber, branchId);
@@ -525,8 +531,11 @@ export class CounterSaleService {
     const aggregatedQtys = new Map<string, { qty: number; name: string }>();
     for (const item of items) {
       const productId = item.productId || item.product_id;
-      const requestedQty = Math.abs(Number(item.quantity) || 0);
-      if (productId && requestedQty > 0) {
+      const itemType = item.itemType || item.item_type || (productId ? 'product' : 'custom');
+      const requestedQty = Math.abs(
+        Number(item.stockQuantityDeducted ?? item.stock_quantity_deducted ?? item.quantity) || 0
+      );
+      if (productId && itemType !== 'custom' && requestedQty > 0) {
         const prodName = item.productName || item.productNameSnapshot || item.product_name_snapshot || 'Product';
         const curr = aggregatedQtys.get(productId) || { qty: 0, name: prodName };
         curr.qty += requestedQty;
@@ -572,6 +581,66 @@ export class CounterSaleService {
       return { success: true, data: fromDbCounterSale(localExisting) };
     }
 
+    const mappedInputItems = items.map((i: any) => {
+      const rawPid = i.productId || i.product_id;
+      const pId = rawPid && isValidUuid(rawPid) ? rawPid : null;
+      const itemType = i.itemType || i.item_type || (pId ? 'product' : 'custom');
+      const pName = i.productName || i.productNameSnapshot || i.product_name_snapshot || 'Product';
+      const pPart = i.partNumber || i.partNumberSnapshot || i.part_number_snapshot || '';
+      const unit = i.unit || 'Piece';
+      const qty = Math.abs(Number(i.quantity) || 0);
+      const deductQty =
+        pId && itemType !== 'custom'
+          ? Math.abs(Number(i.stockQuantityDeducted ?? i.stock_quantity_deducted ?? qty) || 0)
+          : 0;
+      const rate = Number(i.rate) || 0;
+      const lineDiscount = Math.max(0, Number(i.discountAmount ?? i.discount_amount) || 0);
+      const taxPercent = Math.max(0, Number(i.taxPercent ?? i.tax_percent) || 0);
+      const baseNet = Math.max(0, qty * rate - lineDiscount);
+      const taxAmount =
+        i.taxAmount !== undefined || i.tax_amount !== undefined
+          ? Math.max(0, Number(i.taxAmount ?? i.tax_amount) || 0)
+          : Math.round(((baseNet * taxPercent) / 100) * 100) / 100;
+      const lineAmount =
+        i.amount !== undefined && i.amount !== null
+          ? Number(i.amount)
+          : Math.round((baseNet + taxAmount) * 100) / 100;
+      const buyPrice = Number(i.buyPriceSnapshot || i.buy_price_snapshot || 0);
+      return {
+        productId: pId,
+        product_id: pId,
+        itemType,
+        item_type: itemType,
+        productName: pName,
+        product_name: pName,
+        productNameSnapshot: pName,
+        product_name_snapshot: pName,
+        partNumber: pPart,
+        part_number: pPart,
+        partNumberSnapshot: pPart,
+        part_number_snapshot: pPart,
+        unit,
+        quantity: qty,
+        stockQuantityDeducted: deductQty,
+        stock_quantity_deducted: deductQty,
+        rate,
+        discountAmount: lineDiscount,
+        discount_amount: lineDiscount,
+        taxPercent,
+        tax_percent: taxPercent,
+        taxAmount,
+        tax_amount: taxAmount,
+        amount: lineAmount,
+        buyPriceSnapshot: buyPrice,
+        buy_price_snapshot: buyPrice,
+      };
+    });
+
+    const computedSaleTax =
+      sale.taxAmount !== undefined
+        ? Number(sale.taxAmount) || 0
+        : Math.round(mappedInputItems.reduce((s: number, it: any) => s + (Number(it.taxAmount) || 0), 0) * 100) / 100;
+
     // 4. Build RPC Payload with explicit workspace_id
     const rpcPayload: any = {
       workspace_id: isValidUuid(wsId) ? wsId : undefined,
@@ -587,6 +656,7 @@ export class CounterSaleService {
       discount_type: sale.discountType || 'fixed',
       discount_value: sale.discountValue || 0,
       discount_amount: sale.discountAmount || 0,
+      tax_amount: computedSaleTax,
       final_total: finalTotal,
       notes: (sale.notes ? `${sale.notes} ` : '') + (canonicalBranchId && !sale.notes?.includes('[branch:') ? `[branch: ${canonicalBranchId}]` : ''),
       payment_method: paymentMethod,
@@ -594,27 +664,7 @@ export class CounterSaleService {
       balance_amount: balanceAmount,
       payment_reference: sale.paymentReference || null,
       payment_notes: sale.paymentNotes || null,
-      items: items.map((i: any) => {
-        const pId = i.productId || i.product_id;
-        const pName = i.productName || i.productNameSnapshot || i.product_name_snapshot || 'Product';
-        const pPart = i.partNumber || i.partNumberSnapshot || i.part_number_snapshot || '';
-        const qty = Math.abs(Number(i.quantity) || 0);
-        const rate = Number(i.rate) || 0;
-        const buyPrice = Number(i.buyPriceSnapshot || i.buy_price_snapshot || 0);
-        return {
-          productId: pId,
-          product_id: pId,
-          productNameSnapshot: pName,
-          product_name_snapshot: pName,
-          partNumberSnapshot: pPart,
-          part_number_snapshot: pPart,
-          quantity: qty,
-          rate: rate,
-          amount: qty * rate,
-          buyPriceSnapshot: buyPrice,
-          buy_price_snapshot: buyPrice,
-        };
-      }),
+      items: mappedInputItems,
     };
 
     // 5. SERVER-SIDE ATOMIC EXECUTION (If Supabase is configured and authenticated)
@@ -626,12 +676,19 @@ export class CounterSaleService {
 
         if (!rpcErr && rpcRes && rpcRes.success && rpcRes.data) {
           // Instant store inventory sync
-          items.forEach((item: any) => {
+          mappedInputItems.forEach((item: any) => {
             const pId = item.productId || item.product_id;
-            if (pId) store.adjustStock(pId, 'Sale', -Math.abs(item.quantity), `Counter Sale #${invoiceNumber}`, invoiceNumber, canonicalBranchId);
+            const deductQty = Number(item.stockQuantityDeducted ?? item.quantity) || 0;
+            if (pId && item.itemType !== 'custom' && deductQty > 0) {
+              store.adjustStock(pId, 'Sale', -Math.abs(deductQty), `Counter Sale #${invoiceNumber}`, invoiceNumber, canonicalBranchId);
+            }
           });
 
-          const completeSale = fromDbCounterSale(rpcRes.data);
+          const completeSale = fromDbCounterSale({
+            ...rpcPayload,
+            ...rpcRes.data,
+            items: Array.isArray(rpcRes.data.items) && rpcRes.data.items.length > 0 ? rpcRes.data.items : mappedInputItems,
+          });
           store.addOrUpdateCounterSale(completeSale);
           const local = safeStorageGet(LOCAL_SALES_KEY);
           local.unshift(completeSale);
@@ -692,6 +749,7 @@ export class CounterSaleService {
           discount_type: sale.discountType || 'fixed',
           discount_value: sale.discountValue || 0,
           discount_amount: sale.discountAmount || 0,
+          tax_amount: computedSaleTax,
           final_total: finalTotal,
           status: 'COMPLETED',
           notes: (sale.notes ? `${sale.notes} ` : '') + (canonicalBranchId && !sale.notes?.includes('[branch:') ? `[branch: ${canonicalBranchId}]` : ''),
@@ -711,7 +769,7 @@ export class CounterSaleService {
           .select()
           .single();
 
-        if (insertErr && (insertErr.code === '42703' || insertErr.code === 'PGRST204' || insertErr.message?.includes('branch_id') || insertErr.message?.includes('payment_'))) {
+        if (insertErr && (insertErr.code === '42703' || insertErr.code === 'PGRST204' || insertErr.message?.includes('branch_id') || insertErr.message?.includes('payment_') || insertErr.message?.includes('tax_amount'))) {
           // Schema resilience: strip non-core columns and encode metadata into notes
           const corePayload: any = {
             workspace_id: wsId,
@@ -747,19 +805,40 @@ export class CounterSaleService {
         }
 
         const saleId = insertedSale.id;
-        const itemRows = items.map((i: any) => ({
+        const richItemRows = mappedInputItems.map((i: any) => ({
           workspace_id: wsId,
           counter_sale_id: saleId,
-          product_id: (i.productId && isValidUuid(i.productId)) ? i.productId : ((i.product_id && isValidUuid(i.product_id)) ? i.product_id : null),
-          product_name_snapshot: i.productName || i.productNameSnapshot || i.product_name_snapshot || 'Product',
-          part_number_snapshot: i.partNumber || i.partNumberSnapshot || i.part_number_snapshot || '',
-          quantity: Math.abs(Number(i.quantity) || 0),
-          rate: Number(i.rate) || 0,
-          amount: Math.abs(Number(i.quantity) || 0) * (Number(i.rate) || 0),
-          buy_price_snapshot: Number(i.buyPriceSnapshot || i.buy_price_snapshot || 0),
+          product_id: i.productId || null,
+          item_type: i.itemType,
+          product_name_snapshot: i.productNameSnapshot,
+          part_number_snapshot: i.partNumberSnapshot,
+          unit: i.unit,
+          quantity: i.quantity,
+          stock_quantity_deducted: i.stockQuantityDeducted,
+          rate: i.rate,
+          discount_amount: i.discountAmount,
+          tax_percent: i.taxPercent,
+          tax_amount: i.taxAmount,
+          amount: i.amount,
+          buy_price_snapshot: i.buyPriceSnapshot,
         }));
 
-        let { error: itemsErr } = await supabase.from('counter_sale_items').insert(itemRows);
+        let { error: itemsErr } = await supabase.from('counter_sale_items').insert(richItemRows);
+        if (itemsErr && (itemsErr.code === '42703' || itemsErr.code === 'PGRST204')) {
+          const coreItemRows = mappedInputItems.map((i: any) => ({
+            workspace_id: wsId,
+            counter_sale_id: saleId,
+            product_id: i.productId || null,
+            product_name_snapshot: i.productNameSnapshot,
+            part_number_snapshot: i.partNumberSnapshot,
+            quantity: i.quantity,
+            rate: i.rate,
+            amount: i.amount,
+            buy_price_snapshot: i.buyPriceSnapshot,
+          }));
+          const retryItems = await supabase.from('counter_sale_items').insert(coreItemRows);
+          itemsErr = retryItems.error;
+        }
         if (itemsErr) {
           console.error('[counterSaleService] Line items insertion failed, executing rollback of header:', itemsErr);
           await supabase.from('counter_sales').delete().eq('id', saleId);
@@ -771,7 +850,7 @@ export class CounterSaleService {
 
         // STRICT ATOMICITY: Deduct stock ONLY AFTER sale header AND items exist in database
         try {
-          await this.deductCounterSaleStock(items, invoiceNumber, sale.saleDate, canonicalBranchId);
+          await this.deductCounterSaleStock(mappedInputItems, invoiceNumber, sale.saleDate, canonicalBranchId);
         } catch (stockDeductErr: any) {
           console.error('[counterSaleService] Stock deduction failed, rolling back committed sale records:', stockDeductErr);
           await supabase.from('counter_sale_items').delete().eq('counter_sale_id', saleId);
@@ -873,7 +952,7 @@ export class CounterSaleService {
           ...insertedSale,
           branch_id: canonicalBranchId,
           branchId: canonicalBranchId,
-          items: itemRows,
+          items: richItemRows,
         });
 
         store.addOrUpdateCounterSale(completeSale);
@@ -909,19 +988,28 @@ export class CounterSaleService {
       branchId: canonicalBranchId || null,
       sale_number: saleNumber,
       invoice_number: invoiceNumber,
+      tax_amount: computedSaleTax,
+      taxAmount: computedSaleTax,
       payment_method: paymentMethod,
       amount_received: amountReceived,
       balance_amount: balanceAmount,
       notes: (sale.notes ? `${sale.notes} ` : '') + (canonicalBranchId && !sale.notes?.includes('[branch:') ? `[branch: ${canonicalBranchId}]` : ''),
-      items: items.map((i: any) => ({
+      items: mappedInputItems.map((i: any) => ({
         id: `csi-${Date.now()}-${Math.random()}`,
         counterSaleId: saleId,
-        productId: i.productId || i.product_id,
-        productNameSnapshot: i.productName || i.productNameSnapshot || 'Product',
-        partNumberSnapshot: i.partNumber || i.partNumberSnapshot || '',
-        quantity: Math.abs(Number(i.quantity) || 0),
-        rate: Number(i.rate) || 0,
-        amount: (Math.abs(Number(i.quantity) || 0)) * (Number(i.rate) || 0),
+        productId: i.productId || undefined,
+        itemType: i.itemType,
+        productNameSnapshot: i.productNameSnapshot,
+        partNumberSnapshot: i.partNumberSnapshot,
+        unit: i.unit,
+        quantity: i.quantity,
+        stockQuantityDeducted: i.stockQuantityDeducted,
+        rate: i.rate,
+        discountAmount: i.discountAmount,
+        taxPercent: i.taxPercent,
+        taxAmount: i.taxAmount,
+        amount: i.amount,
+        buyPriceSnapshot: i.buyPriceSnapshot,
         createdAt: new Date().toISOString(),
       })),
       createdAt: new Date().toISOString(),
@@ -932,7 +1020,7 @@ export class CounterSaleService {
     safeStorageSave(LOCAL_SALES_KEY, local);
 
     // Deduct stock in local store only
-    await this.deductCounterSaleStock(items, invoiceNumber, sale.saleDate, canonicalBranchId);
+    await this.deductCounterSaleStock(mappedInputItems, invoiceNumber, sale.saleDate, canonicalBranchId);
 
     // Synchronize local Daybook & Cashbook
     try {

@@ -10,6 +10,13 @@ import { validateIndianPhoneNumber } from '../../lib/phoneUtils';
 import { hasCurrentUserPermission, requirePermission } from '../../lib/permissions';
 import { auditLogService } from './auditLogService';
 import { resolveAuthoritativeStock } from './productStockResolver';
+import {
+  normalizeBarcode,
+  normalizeBarcodeKey,
+  validateBarcode,
+  findDuplicateBarcodeProduct,
+  findProductByBarcode as findBarcodeMatchInList,
+} from '../../lib/barcodeUtils';
 
 const LOCAL_PRODUCTS_KEY = 'vistaar_local_products_db';
 
@@ -119,6 +126,7 @@ export class ProductService {
             p.name.toLowerCase().includes(s) ||
             p.sku.toLowerCase().includes(s) ||
             (p.partNumber && p.partNumber.toLowerCase().includes(s)) ||
+            ((p as any).barcode && (p as any).barcode.toLowerCase().includes(s)) ||
             (p.hsnSac && p.hsnSac.toLowerCase().includes(s)) ||
             (p.location && p.location.toLowerCase().includes(s))
         );
@@ -133,8 +141,8 @@ export class ProductService {
     if (!options?.workspaceId || !isValidUuid(options.workspaceId)) {
       wsId = await this.getOrFetchWorkspaceId();
     }
-    const SELECT_FIELDS = 'id, workspace_id, name, sku, part_number, product_code, category_id, categories(name), brand, unit, buy_price, selling_price, current_stock, minimum_stock, hsn_sac, location, gst_rate, tax_percent, active, created_at, updated_at';
-    const SELECT_FIELDS_FALLBACK = 'id, workspace_id, name, sku, part_number, product_code, category_id, categories(name), brand, unit, buy_price, selling_price, current_stock, minimum_stock, hsn_sac, gst_rate, tax_percent, active, created_at, updated_at';
+    const SELECT_FIELDS = 'id, workspace_id, name, sku, part_number, product_code, barcode, category_id, categories(name), brand, unit, buy_price, selling_price, current_stock, minimum_stock, hsn_sac, location, gst_rate, tax_percent, active, created_at, updated_at';
+    const SELECT_FIELDS_FALLBACK = 'id, workspace_id, name, sku, part_number, product_code, barcode, category_id, categories(name), brand, unit, buy_price, selling_price, current_stock, minimum_stock, hsn_sac, gst_rate, tax_percent, active, created_at, updated_at';
 
     const buildQuery = (fields: string, includeLocationSearch: boolean) => {
       let q = supabase
@@ -149,9 +157,9 @@ export class ProductService {
       if (options?.search) {
         const s = `%${options.search}%`;
         if (includeLocationSearch) {
-          q = q.or(`name.ilike.${s},sku.ilike.${s},part_number.ilike.${s},hsn_sac.ilike.${s},location.ilike.${s}`);
+          q = q.or(`name.ilike.${s},sku.ilike.${s},part_number.ilike.${s},barcode.ilike.${s},hsn_sac.ilike.${s},location.ilike.${s}`);
         } else {
-          q = q.or(`name.ilike.${s},sku.ilike.${s},part_number.ilike.${s},hsn_sac.ilike.${s}`);
+          q = q.or(`name.ilike.${s},sku.ilike.${s},part_number.ilike.${s},barcode.ilike.${s},hsn_sac.ilike.${s}`);
         }
       }
 
@@ -455,13 +463,130 @@ export class ProductService {
   }
 
 
+  /**
+   * Validates barcode format and workspace-scoped uniqueness across active products.
+   */
+  private async ensureWorkspaceBarcodeUnique(
+    workspaceId: string,
+    rawBarcode: string | null | undefined,
+    excludeProductId?: string
+  ): Promise<{ normalized?: string; error?: string }> {
+    const check = validateBarcode(rawBarcode);
+    if (!check.valid) {
+      return { error: check.error };
+    }
+    if (!check.normalized) {
+      return { normalized: undefined };
+    }
+
+    if (!isSupabaseConfigured()) {
+      const local = safeGetTenantStorage<Product>(LOCAL_PRODUCTS_KEY, []);
+      const dup = findDuplicateBarcodeProduct(local, check.normalized, excludeProductId);
+      if (dup) {
+        return { error: `Duplicate Barcode: "${dup.name}" already uses barcode "${check.normalized}" in this workspace.` };
+      }
+      return { normalized: check.normalized };
+    }
+
+    if (isValidUuid(workspaceId)) {
+      let q = supabase
+        .from('products')
+        .select('id, name, barcode')
+        .eq('workspace_id', workspaceId)
+        .eq('active', true)
+        .ilike('barcode', check.normalized);
+
+      if (excludeProductId && isValidUuid(excludeProductId)) {
+        q = q.neq('id', excludeProductId);
+      }
+
+      const { data, error } = await q.limit(5);
+      if (!error && Array.isArray(data)) {
+        const dup = data.find(
+          (row: any) => normalizeBarcodeKey(row.barcode) === normalizeBarcodeKey(check.normalized)
+        );
+        if (dup) {
+          return {
+            error: `Duplicate Barcode: "${dup.name}" already uses barcode "${check.normalized}" in this workspace.`,
+          };
+        }
+      }
+    }
+
+    return { normalized: check.normalized };
+  }
+
+  /**
+   * Resolves an exact active product by normalized barcode inside the current workspace,
+   * enriched with authoritative branch stock.
+   */
+  public async findProductByBarcode(
+    rawBarcode: string,
+    branchId?: string
+  ): Promise<{ product?: Product; error?: string }> {
+    const normalized = normalizeBarcode(rawBarcode);
+    if (!normalized) return {};
+
+    // First check branch-enriched product list via getProducts (fast cached path + authoritative branch stock)
+    const prodRes = await this.getProducts({ branchId });
+    const listMatch = findBarcodeMatchInList(prodRes.data || [], normalized);
+    if (listMatch) {
+      return { product: listMatch };
+    }
+
+    if (!isSupabaseConfigured()) {
+      return {};
+    }
+
+    try {
+      const wsId = await this.getOrFetchWorkspaceId();
+      if (!isValidUuid(wsId)) return {};
+
+      const { data, error } = await supabase
+        .from('products')
+        .select('id, workspace_id, name, sku, part_number, product_code, barcode, category_id, categories(name), brand, unit, buy_price, selling_price, current_stock, minimum_stock, hsn_sac, location, gst_rate, tax_percent, active, created_at, updated_at')
+        .eq('workspace_id', wsId)
+        .eq('active', true)
+        .ilike('barcode', normalized)
+        .limit(5);
+
+      if (error || !data || data.length === 0) {
+        return {};
+      }
+
+      const exactRow = (data as DbProduct[]).find(
+        (row) => normalizeBarcodeKey(row.barcode) === normalizeBarcodeKey(normalized)
+      );
+      if (!exactRow) return {};
+
+      const mapped = fromDbProduct(exactRow);
+      if (branchId) {
+        mapped.currentStock = await this.getProductAvailableStock(mapped.id, branchId);
+        mapped.branchId = branchId;
+      }
+      return { product: mapped };
+    } catch (e: any) {
+      return { error: handleSupabaseError(e, 'findProductByBarcode') };
+    }
+  }
+
   public async createProduct(product: Partial<Product>): Promise<{ product?: Product; error?: string }> {
     const prodName = (product.name || (product as any).productName || 'Untitled Product').trim();
     const partNo = (product.partNumber || (product as any).productCode || '').trim();
     const skuCode = (product.sku || partNo || `SKU-${Date.now()}`).trim();
     const initialStock = Number(product.currentStock) || 0;
+    const barcodeCheck = validateBarcode(product.barcode);
+    if (!barcodeCheck.valid) {
+      return { error: barcodeCheck.error };
+    }
+    const cleanBarcode = barcodeCheck.normalized || undefined;
 
     if (!isSupabaseConfigured()) {
+      const dupCheck = await this.ensureWorkspaceBarcodeUnique('', cleanBarcode);
+      if (dupCheck.error) {
+        return { error: dupCheck.error };
+      }
+
       const fullProd: Product = {
         id: product.id || `prod-${Date.now()}`,
         name: prodName,
@@ -469,6 +594,7 @@ export class ProductService {
         sku: skuCode,
         partNumber: partNo,
         productCode: partNo,
+        barcode: cleanBarcode,
         category: product.category || 'General',
         brand: product.brand || '',
         unit: product.unit || 'Piece',
@@ -557,6 +683,11 @@ export class ProductService {
 
     supabaseAuthService.assertWorkspaceIdValid(authWsId, 'INSERT', 'products');
     const wsId = authWsId;
+
+    const dupCheck = await this.ensureWorkspaceBarcodeUnique(wsId, cleanBarcode);
+    if (dupCheck.error) {
+      return { error: dupCheck.error };
+    }
 
     // Resolve Category ID if name provided but ID missing
     let resolvedCategoryId = product.categoryId;
@@ -1115,11 +1246,36 @@ export class ProductService {
     delete (sanitizedProduct as any).currentStock;
     delete (sanitizedProduct as any).current_stock;
 
+    // Never overwrite existing barcode when barcode property is omitted or undefined;
+    // normalize non-empty barcode values and validate workspace-scoped uniqueness.
+    const hasExplicitBarcode = Object.prototype.hasOwnProperty.call(sanitizedProduct, 'barcode')
+      && sanitizedProduct.barcode !== undefined;
+
+    if (hasExplicitBarcode) {
+      const barcodeCheck = validateBarcode(sanitizedProduct.barcode);
+      if (!barcodeCheck.valid) {
+        return { error: barcodeCheck.error };
+      }
+      (sanitizedProduct as any).barcode = barcodeCheck.normalized ? barcodeCheck.normalized : null;
+    } else {
+      delete (sanitizedProduct as any).barcode;
+    }
+
     if (!isSupabaseConfigured()) {
+      if (hasExplicitBarcode && sanitizedProduct.barcode) {
+        const dupCheck = await this.ensureWorkspaceBarcodeUnique('', sanitizedProduct.barcode, id);
+        if (dupCheck.error) {
+          return { error: dupCheck.error };
+        }
+      }
       const local = safeGetTenantStorage<Product>(LOCAL_PRODUCTS_KEY, []);
       const idx = local.findIndex((p) => p.id === id);
       if (idx !== -1) {
-        local[idx] = { ...local[idx], ...sanitizedProduct, updatedAt: new Date().toISOString() };
+        const nextProd: Product = { ...local[idx], ...sanitizedProduct, updatedAt: new Date().toISOString() };
+        if (hasExplicitBarcode && !sanitizedProduct.barcode) {
+          delete nextProd.barcode;
+        }
+        local[idx] = nextProd;
         safeSaveTenantStorage(LOCAL_PRODUCTS_KEY, local);
         return { product: local[idx] };
       }
@@ -1127,6 +1283,12 @@ export class ProductService {
     }
 
     const wsId = this.getWorkspaceId();
+    if (hasExplicitBarcode && sanitizedProduct.barcode) {
+      const dupCheck = await this.ensureWorkspaceBarcodeUnique(wsId, sanitizedProduct.barcode, id);
+      if (dupCheck.error) {
+        return { error: dupCheck.error };
+      }
+    }
     const payload = toDbProduct(sanitizedProduct, wsId);
     // Explicitly delete current_stock from DB payload to ensure DB trigger / metadata separation
     delete (payload as any).current_stock;

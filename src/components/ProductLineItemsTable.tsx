@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Plus, Trash2, AlertCircle, Sparkles, Edit2 } from 'lucide-react';
+import { Plus, Trash2, AlertCircle, Sparkles, Edit2, RotateCcw } from 'lucide-react';
 import { Product } from '../types';
 import { ProductAutocomplete } from './ProductAutocomplete';
 import { QuantityInput } from './QuantityInput';
@@ -12,7 +12,18 @@ import {
   getProductStock,
   isEmptyLineItem,
   filterValidLineItems,
+  applyProductSelectionToLineItems,
 } from '../lib/productHelpers';
+import {
+  RETAIL_UNIT_OPTIONS,
+  calculateConvertedUnitPrice,
+  calculateStockDeductionQuantity,
+  formatDisplayUnit,
+  getCompatibleUnits,
+  isFractionalUnit,
+  roundCurrency,
+  roundQuantity,
+} from '../lib/unitConversion';
 import { showToast } from './Toast';
 import { ALLOWED_TAX_RATES } from '../constants/tax';
 
@@ -26,8 +37,10 @@ export interface LineItemRow {
   partNumber?: string;
   sku?: string;
   unit?: string;
+  inventoryUnit?: string;
   quantity: number;
   sellingPrice: number;
+  defaultSellingPrice?: number;
   taxPercent: number;
   discountAmount?: number;
   availableStock?: number;
@@ -42,6 +55,8 @@ export interface ProductLineItemsTableProps {
   usesPartNumber?: boolean | null;
   onStockWarning?: (warning: string) => void;
   branchId?: string;
+  openCustomTrigger?: number;
+  canEditPrice?: boolean;
 }
 
 export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
@@ -52,9 +67,15 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
   fallbackProducts = [],
   usesPartNumber = false,
   branchId,
+  openCustomTrigger,
+  canEditPrice = true,
 }) => {
+  const isCounterSale = mode === 'counterSale';
   const isInvoice = mode === 'invoice' || mode === 'quotation';
   const isQuotation = mode === 'quotation';
+  const allowCustom = isQuotation || isCounterSale;
+  const showTaxColumn = isInvoice || isCounterSale;
+  const taxChoices = Array.from(new Set([0, ...ALLOWED_TAX_RATES])).sort((a, b) => a - b);
 
   // Custom Product Modal State
   const [customModalOpen, setCustomModalOpen] = useState(false);
@@ -65,9 +86,16 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
     partNumber: '',
     quantity: 1,
     rate: 0,
-    taxPercent: 18,
-    unit: 'Pcs',
+    discountAmount: 0,
+    taxPercent: isCounterSale ? 0 : 18,
+    unit: 'Piece',
   });
+
+  useEffect(() => {
+    if (openCustomTrigger && openCustomTrigger > 0) {
+      handleOpenCustomModal('');
+    }
+  }, [openCustomTrigger]);
 
   // Refs for keyboard focus chaining across rows
   const partNumberInputRefs = useRef<{ [key: number]: HTMLInputElement | null }>({});
@@ -118,8 +146,9 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
         partNumber: row.partNumber || '',
         quantity: row.quantity || 1,
         rate: row.sellingPrice || 0,
-        taxPercent: row.taxPercent ?? 18,
-        unit: row.unit || 'Pcs',
+        discountAmount: row.discountAmount || 0,
+        taxPercent: row.taxPercent ?? (isCounterSale ? 0 : 18),
+        unit: row.unit || 'Piece',
       });
     } else {
       setCustomForm({
@@ -128,8 +157,9 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
         partNumber: '',
         quantity: 1,
         rate: 0,
-        taxPercent: 18,
-        unit: 'Pcs',
+        discountAmount: 0,
+        taxPercent: isCounterSale ? 0 : 18,
+        unit: 'Piece',
       });
     }
     setCustomModalOpen(true);
@@ -148,11 +178,13 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
       productName: customForm.name.trim(),
       description: customForm.description.trim() || undefined,
       partNumber: customForm.partNumber.trim() || undefined,
-      unit: customForm.unit || 'Pcs',
-      quantity: Math.max(1, customForm.quantity || 1),
-      sellingPrice: Math.max(0, customForm.rate || 0),
-      taxPercent: isInvoice ? (customForm.taxPercent ?? 18) : 0,
-      discountAmount: 0,
+      unit: customForm.unit.trim() || 'Piece',
+      inventoryUnit: customForm.unit.trim() || 'Piece',
+      quantity: Math.max(0.01, roundQuantity(customForm.quantity || 1, 4)),
+      sellingPrice: Math.max(0, roundCurrency(customForm.rate || 0)),
+      defaultSellingPrice: Math.max(0, roundCurrency(customForm.rate || 0)),
+      taxPercent: showTaxColumn ? Math.max(0, customForm.taxPercent ?? 0) : 0,
+      discountAmount: Math.max(0, roundCurrency(customForm.discountAmount || 0)),
       availableStock: undefined,
     };
 
@@ -198,87 +230,74 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
   };
 
   const handleProductSelect = (rowIndex: number, product: Product) => {
-    const existingIndex = items.findIndex(
-      (item, idx) => idx !== rowIndex && item.productId && item.productId === product.id
-    );
+    const result = applyProductSelectionToLineItems(items, product, {
+      rowIndex,
+      isInvoiceTaxEnabled: isInvoice,
+      enforceStockCap: false,
+    });
 
-    const displayName = getProductDisplayName(product);
-    const partNo = getProductPartNumber(product);
-    const sellPrice = getProductSellingPrice(product);
-    const taxRate = isInvoice ? getProductTaxRate(product) : 0;
-    const stock = getProductStock(product);
-    const unit = product.unit || 'Pcs';
+    onChange(result.items);
 
-    if (existingIndex > -1) {
-      // Duplicate product detected: increment existing row's quantity
-      const updated = [...items];
-      const existing = updated[existingIndex];
-      const newQty = (existing.quantity || 1) + (items[rowIndex]?.quantity || 1);
-
-      updated[existingIndex] = {
-        ...existing,
-        quantity: newQty,
-        availableStock: stock,
-      };
-
-      // Remove or reset the duplicate row if it was just created
-      if (!items[rowIndex].productId && items[rowIndex].itemType !== 'custom') {
-        updated.splice(rowIndex, 1);
-      }
-
-      onChange(updated);
+    if (result.action === 'incremented') {
       showToast(
-        `"${displayName}" is already in the list. Increased quantity to ${newQty}.`,
+        `"${getProductDisplayName(product)}" is already in the list. Increased quantity to ${result.newQuantity}.`,
         'info'
       );
-
-      // Focus existing row's quantity input
       setTimeout(() => {
-        quantityInputRefs.current[existingIndex]?.focus();
+        quantityInputRefs.current[result.targetIndex]?.focus();
       }, 50);
       return;
     }
 
-    // Populate the selected row
-    const updated = [...items];
-    updated[rowIndex] = {
-      ...updated[rowIndex],
-      itemType: 'product',
-      productId: product.id,
-      productName: displayName,
-      description: undefined,
-      partNumber: partNo,
-      sku: product.sku || '',
-      unit: unit,
-      quantity: updated[rowIndex]?.quantity > 0 ? updated[rowIndex].quantity : 1,
-      sellingPrice: sellPrice,
-      taxPercent: taxRate,
-      availableStock: stock,
-    };
-
-    onChange(updated);
-
     // Auto-advance focus to Quantity input
     setTimeout(() => {
-      quantityInputRefs.current[rowIndex]?.focus();
-      quantityInputRefs.current[rowIndex]?.select();
+      quantityInputRefs.current[result.targetIndex]?.focus();
+      quantityInputRefs.current[result.targetIndex]?.select();
     }, 50);
   };
 
   const handleQuantityChange = (index: number, newQty: number) => {
     const updated = [...items];
+    const allowDec = isCounterSale || isFractionalUnit(updated[index]?.unit);
+    const clamped = allowDec ? Math.max(0.01, roundQuantity(newQty, 4)) : Math.max(1, Math.round(newQty));
     updated[index] = {
       ...updated[index],
-      quantity: Math.max(1, newQty),
+      quantity: clamped,
+    };
+    onChange(updated);
+  };
+
+  const handleUnitChange = (index: number, nextUnit: string) => {
+    const updated = [...items];
+    const row = updated[index];
+    if (!row) return;
+    const prevUnit = row.unit || row.inventoryUnit || 'Piece';
+    const convertedPrice = calculateConvertedUnitPrice(row.sellingPrice, prevUnit, nextUnit);
+    updated[index] = {
+      ...row,
+      unit: nextUnit,
+      sellingPrice: convertedPrice,
     };
     onChange(updated);
   };
 
   const handleRateChange = (index: number, newRate: number) => {
+    const target = items[index];
+    const isCatalogItem = Boolean(target?.productId) && target?.itemType !== 'custom';
+    if (!canEditPrice && isCatalogItem) return;
     const updated = [...items];
     updated[index] = {
       ...updated[index],
       sellingPrice: Math.max(0, newRate),
+    };
+    onChange(updated);
+  };
+
+  const handleLineDiscountChange = (index: number, newDiscount: number) => {
+    const updated = [...items];
+    updated[index] = {
+      ...updated[index],
+      discountAmount: Math.max(0, newDiscount),
     };
     onChange(updated);
   };
@@ -322,11 +341,8 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
   const calculateLineTotal = (item: LineItemRow): number => {
     const lineSubtotal = (item.quantity || 0) * (item.sellingPrice || 0);
     const afterDiscount = Math.max(0, lineSubtotal - (item.discountAmount || 0));
-    if (isInvoice) {
-      const taxAmount = (afterDiscount * (item.taxPercent || 0)) / 100;
-      return afterDiscount + taxAmount;
-    }
-    return afterDiscount;
+    const taxAmount = showTaxColumn ? (afterDiscount * (item.taxPercent || 0)) / 100 : 0;
+    return roundCurrency(afterDiscount + taxAmount);
   };
 
   return (
@@ -336,28 +352,47 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
         <table className="w-full text-left border-collapse text-xs">
           <thead>
             <tr className="bg-slate-50/80 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800 text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-              <th className="py-3.5 px-3.5 w-[240px] xl:w-[280px]">
+              <th className="py-3.5 px-3.5 w-[220px] xl:w-[260px]">
                 Part Number {usesPartNumber ? <span className="text-rose-500">*</span> : ''}
               </th>
-              <th className="py-3.5 px-3.5 min-w-[220px]">Part Name</th>
-              <th className="py-3.5 px-3 w-[130px] text-center">Quantity</th>
+              <th className="py-3.5 px-3.5 min-w-[200px]">Product Name</th>
+              <th className="py-3.5 px-3 w-[160px] text-center">Qty & Unit</th>
               <th className="py-3.5 px-3 w-[130px] text-right">Rate</th>
-              {isInvoice && <th className="py-3.5 px-3 w-[100px] text-right">Tax (%)</th>}
-              <th className="py-3.5 px-3 w-[140px] text-right">Total</th>
-              <th className="py-3.5 px-2 w-[50px] text-center"></th>
+              {isCounterSale && <th className="py-3.5 px-2.5 w-[95px] text-right">Disc ({currency})</th>}
+              {showTaxColumn && <th className="py-3.5 px-2.5 w-[88px] text-right">Tax (%)</th>}
+              <th className="py-3.5 px-3 w-[125px] text-right">Total</th>
+              <th className="py-3.5 px-2 w-[45px] text-center"></th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 font-medium">
             {items.map((item, idx) => {
               const lineTotal = calculateLineTotal(item);
               const isCustom = item.itemType === 'custom' || (!item.productId && !!item.productName);
+              const baseInvUnit = item.inventoryUnit || item.unit || 'Piece';
+              const activeUnit = item.unit || baseInvUnit;
+              const compatibleUnits = isCustom
+                ? Array.from(new Set([activeUnit, ...RETAIL_UNIT_OPTIONS]))
+                : getCompatibleUnits(baseInvUnit);
+              const deductedInvQty =
+                item.productId && !isCustom
+                  ? calculateStockDeductionQuantity(item.quantity, activeUnit, baseInvUnit)
+                  : 0;
               // Stock depletion check only applies to catalog products in invoice/counterSale mode, NEVER for quotations
               const isStockDepleted =
                 !isQuotation &&
+                !isCustom &&
                 !!item.productId &&
                 item.availableStock !== undefined &&
-                item.quantity > item.availableStock;
+                deductedInvQty > item.availableStock;
               const hasNoProduct = !item.productId && !item.productName;
+              const expectedCatalogPrice =
+                item.defaultSellingPrice !== undefined
+                  ? calculateConvertedUnitPrice(item.defaultSellingPrice, baseInvUnit, activeUnit)
+                  : undefined;
+              const isPriceOverridden =
+                !isCustom &&
+                expectedCatalogPrice !== undefined &&
+                Math.abs((item.sellingPrice || 0) - expectedCatalogPrice) > 0.01;
 
               return (
                 <tr
@@ -398,7 +433,7 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                           currency={currency}
                           placeholder={usesPartNumber ? 'Type part number *' : 'Part # or product...'}
                           prioritizePartNumber={true}
-                          allowCustomProduct={isQuotation}
+                          allowCustomProduct={allowCustom}
                           onAddCustomProduct={(typed) => handleOpenCustomModal(typed, idx)}
                           branchId={branchId}
                           inputClassName={
@@ -458,7 +493,7 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                           )}
                         </span>
                         {item.productId && (
-                          <div className="flex items-center gap-2 mt-1">
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
                             <span
                               className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ${
                                 isStockDepleted
@@ -466,8 +501,13 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                               }`}
                             >
-                              Stock: {item.availableStock ?? 0} {item.unit || 'Pcs'}
+                              Stock: {item.availableStock ?? 0} {baseInvUnit}
                             </span>
+                            {formatDisplayUnit(activeUnit) !== formatDisplayUnit(baseInvUnit) && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                                Deducts {deductedInvQty} {baseInvUnit}
+                              </span>
+                            )}
                             {isStockDepleted && (
                               <span className="text-[10px] text-rose-600 dark:text-rose-400 font-bold flex items-center gap-0.5">
                                 <AlertCircle className="w-3 h-3 shrink-0" />
@@ -480,13 +520,15 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                     )}
                   </td>
 
-                  {/* Column 3: Quantity */}
+                  {/* Column 3: Quantity & Unit */}
                   <td className="py-2.5 px-3 align-top text-center">
-                    <div className="flex justify-center pt-0.5">
+                    <div className="flex flex-col items-center gap-1 pt-0.5">
                       <QuantityInput
                         ref={(el) => { quantityInputRefs.current[idx] = el; }}
                         size="sm"
-                        min={1}
+                        min={isCounterSale || isFractionalUnit(activeUnit) ? 0.01 : 1}
+                        step={isFractionalUnit(activeUnit) ? 0.5 : 1}
+                        allowDecimal={isCounterSale || isFractionalUnit(activeUnit)}
                         value={item.quantity}
                         onChange={(val) => handleQuantityChange(idx, val)}
                         selectOnFocus={true}
@@ -503,62 +545,111 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                           }
                         }}
                       />
+                      {compatibleUnits.length > 1 ? (
+                        <select
+                          aria-label={`Unit for row ${idx + 1}`}
+                          value={activeUnit}
+                          onChange={(e) => handleUnitChange(idx, e.target.value)}
+                          className="w-full max-w-[110px] px-1.5 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-200 text-center cursor-pointer"
+                        >
+                          {compatibleUnits.map((u) => (
+                            <option key={u} value={u}>
+                              {u}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500">
+                          {activeUnit}
+                        </span>
+                      )}
                     </div>
                   </td>
 
                   {/* Column 4: Rate */}
                   <td className="py-2.5 px-3 align-top text-right">
-                    <div className="relative inline-block w-full max-w-[110px]">
-                      <span className="absolute left-2.5 top-2 text-[11px] font-bold text-slate-400 pointer-events-none">
-                        {currency}
-                      </span>
+                    <div className="inline-flex flex-col items-end w-full max-w-[115px]">
+                      <div className="relative w-full">
+                        <span className="absolute left-2.5 top-2 text-[11px] font-bold text-slate-400 pointer-events-none">
+                          {currency}
+                        </span>
+                        <input
+                          ref={(el) => { rateInputRefs.current[idx] = el; }}
+                          type="number"
+                          inputMode="decimal"
+                          step="0.01"
+                          min="0"
+                          disabled={!canEditPrice && !isCustom && Boolean(item.productId)}
+                          value={item.sellingPrice || ''}
+                          onChange={(e) => handleRateChange(idx, parseFloat(e.target.value) || 0)}
+                          onFocus={(e) => e.target.select()}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              if (showTaxColumn) {
+                                taxInputRefs.current[idx]?.focus();
+                              } else {
+                                handleAddItem();
+                              }
+                            } else if (e.key === 'Tab' && !e.shiftKey) {
+                              if (showTaxColumn) {
+                                e.preventDefault();
+                                taxInputRefs.current[idx]?.focus();
+                              }
+                            }
+                          }}
+                          className="w-full pl-6 pr-2 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
+                          placeholder="0.00"
+                        />
+                      </div>
+                      {isPriceOverridden && expectedCatalogPrice !== undefined && (
+                        <button
+                          type="button"
+                          onClick={() => handleRateChange(idx, expectedCatalogPrice)}
+                          title="Reset to catalog selling price"
+                          className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          <span>Catalog: {currency}{expectedCatalogPrice}</span>
+                        </button>
+                      )}
+                    </div>
+                  </td>
+
+                  {/* Column 4b: Line Discount (Counter Sale) */}
+                  {isCounterSale && (
+                    <td className="py-2.5 px-2.5 align-top text-right">
                       <input
-                        ref={(el) => { rateInputRefs.current[idx] = el; }}
                         type="number"
                         inputMode="decimal"
                         step="0.01"
                         min="0"
-                        value={item.sellingPrice || ''}
-                        onChange={(e) => handleRateChange(idx, parseFloat(e.target.value) || 0)}
-                        onFocus={(e) => e.target.select()}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            if (isInvoice) {
-                              taxInputRefs.current[idx]?.focus();
-                            } else {
-                              handleAddItem();
-                            }
-                          } else if (e.key === 'Tab' && !e.shiftKey) {
-                            if (isInvoice) {
-                              e.preventDefault();
-                              taxInputRefs.current[idx]?.focus();
-                            }
-                          }
-                        }}
-                        className="w-full pl-6 pr-2 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        placeholder="0.00"
+                        value={item.discountAmount || ''}
+                        onChange={(e) => handleLineDiscountChange(idx, parseFloat(e.target.value) || 0)}
+                        placeholder="0"
+                        aria-label={`Discount for row ${idx + 1}`}
+                        className="w-full max-w-[80px] px-2 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right focus:outline-none focus:ring-2 focus:ring-blue-500"
                       />
-                    </div>
-                  </td>
+                    </td>
+                  )}
 
-                  {/* Column 5: Tax (%) — INVOICE & QUOTATION */}
-                  {isInvoice && (
-                    <td className="py-2.5 px-3 align-top text-right">
-                      <div className="relative inline-block w-full max-w-[85px]">
+                  {/* Column 5: Tax (%) */}
+                  {showTaxColumn && (
+                    <td className="py-2.5 px-2.5 align-top text-right">
+                      <div className="relative inline-block w-full max-w-[80px]">
                         <select
                           ref={(el) => { taxInputRefs.current[idx] = el; }}
-                          value={item.taxPercent ?? 18}
-                          onChange={(e) => handleTaxChange(idx, parseInt(e.target.value, 10) || 0)}
+                          value={item.taxPercent ?? (isCounterSale ? 0 : 18)}
+                          onChange={(e) => handleTaxChange(idx, parseFloat(e.target.value) || 0)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
                               e.preventDefault();
                               handleAddItem();
                             }
                           }}
-                          className="w-full px-2 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                          className="w-full px-1.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                         >
-                          {ALLOWED_TAX_RATES.map((rate) => (
+                          {taxChoices.map((rate) => (
                             <option key={rate} value={rate}>
                               {rate}%
                             </option>
@@ -598,11 +689,21 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
         {items.map((item, idx) => {
           const lineTotal = calculateLineTotal(item);
           const isCustom = item.itemType === 'custom' || (!item.productId && !!item.productName);
+          const baseInvUnit = item.inventoryUnit || item.unit || 'Piece';
+          const activeUnit = item.unit || baseInvUnit;
+          const compatibleUnits = isCustom
+            ? Array.from(new Set([activeUnit, ...RETAIL_UNIT_OPTIONS]))
+            : getCompatibleUnits(baseInvUnit);
+          const deductedInvQty =
+            item.productId && !isCustom
+              ? calculateStockDeductionQuantity(item.quantity, activeUnit, baseInvUnit)
+              : 0;
           const isStockDepleted =
             !isQuotation &&
+            !isCustom &&
             !!item.productId &&
             item.availableStock !== undefined &&
-            item.quantity > item.availableStock;
+            deductedInvQty > item.availableStock;
 
           return (
             <div
@@ -689,7 +790,7 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                       currency={currency}
                       placeholder={usesPartNumber ? 'Type part number *' : 'Part # or product...'}
                       prioritizePartNumber={true}
-                      allowCustomProduct={isQuotation}
+                      allowCustomProduct={allowCustom}
                       onAddCustomProduct={(typed) => handleOpenCustomModal(typed, idx)}
                       branchId={branchId}
                     />
@@ -707,7 +808,7 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                             : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                         }`}
                       >
-                        Stock: {item.availableStock ?? 0} {item.unit || 'Pcs'}
+                        Stock: {item.availableStock ?? 0} {baseInvUnit}
                       </span>
                     </div>
                   )}
@@ -717,15 +818,34 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <div>
                   <label className="block text-[10px] font-bold uppercase text-slate-400 dark:text-slate-500 mb-1">
-                    Quantity
+                    Quantity & Unit
                   </label>
-                  <QuantityInput
-                    size="sm"
-                    min={1}
-                    value={item.quantity}
-                    onChange={(val) => handleQuantityChange(idx, val)}
-                    selectOnFocus={true}
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <QuantityInput
+                      size="sm"
+                      min={isCounterSale || isFractionalUnit(activeUnit) ? 0.01 : 1}
+                      step={isFractionalUnit(activeUnit) ? 0.5 : 1}
+                      allowDecimal={isCounterSale || isFractionalUnit(activeUnit)}
+                      value={item.quantity}
+                      onChange={(val) => handleQuantityChange(idx, val)}
+                      selectOnFocus={true}
+                    />
+                    {compatibleUnits.length > 1 ? (
+                      <select
+                        value={activeUnit}
+                        onChange={(e) => handleUnitChange(idx, e.target.value)}
+                        className="px-2 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-[11px] font-bold text-slate-800 dark:text-slate-200"
+                      >
+                        {compatibleUnits.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="text-[11px] font-bold text-slate-500">{activeUnit}</span>
+                    )}
+                  </div>
                 </div>
 
                 <div>
@@ -737,34 +857,54 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                     inputMode="decimal"
                     step="0.01"
                     min="0"
+                    disabled={!canEditPrice && !isCustom && Boolean(item.productId)}
                     value={item.sellingPrice || ''}
                     onChange={(e) => handleRateChange(idx, parseFloat(e.target.value) || 0)}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right"
+                    className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right disabled:opacity-60"
                     placeholder="0.00"
                   />
                 </div>
               </div>
 
-              {isInvoice && (
-                <div className="grid grid-cols-2 gap-3 pt-1">
-                  <div>
-                    <label className="block text-[10px] font-bold uppercase text-slate-400 dark:text-slate-500 mb-1">
-                      Tax (%)
-                    </label>
-                    <select
-                      value={item.taxPercent ?? 18}
-                      onChange={(e) => handleTaxChange(idx, parseInt(e.target.value, 10) || 0)}
-                      className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right cursor-pointer"
-                    >
-                      {ALLOWED_TAX_RATES.map((rate) => (
-                        <option key={rate} value={rate}>
-                          {rate}%
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+              {(showTaxColumn || isCounterSale) && (
+                <div className="grid grid-cols-3 gap-2 pt-1 items-end">
+                  {isCounterSale && (
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase text-slate-400 dark:text-slate-500 mb-1">
+                        Disc ({currency})
+                      </label>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        step="0.01"
+                        min="0"
+                        value={item.discountAmount || ''}
+                        onChange={(e) => handleLineDiscountChange(idx, parseFloat(e.target.value) || 0)}
+                        className="w-full px-2 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right"
+                        placeholder="0"
+                      />
+                    </div>
+                  )}
+                  {showTaxColumn && (
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase text-slate-400 dark:text-slate-500 mb-1">
+                        Tax (%)
+                      </label>
+                      <select
+                        value={item.taxPercent ?? (isCounterSale ? 0 : 18)}
+                        onChange={(e) => handleTaxChange(idx, parseFloat(e.target.value) || 0)}
+                        className="w-full px-2 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right cursor-pointer"
+                      >
+                        {taxChoices.map((rate) => (
+                          <option key={rate} value={rate}>
+                            {rate}%
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
 
-                  <div className="text-right flex flex-col justify-end">
+                  <div className={`text-right flex flex-col justify-end ${isCounterSale ? '' : 'col-span-2'}`}>
                     <span className="text-[10px] font-bold uppercase text-slate-400 dark:text-slate-500 mb-1">
                       Line Total
                     </span>
@@ -775,7 +915,7 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                 </div>
               )}
 
-              {!isInvoice && (
+              {!showTaxColumn && !isCounterSale && (
                 <div className="flex justify-between items-center pt-2 border-t border-slate-100 dark:border-slate-800">
                   <span className="text-xs font-bold text-slate-500">Line Total:</span>
                   <span className="text-sm font-black text-slate-900 dark:text-slate-100">
@@ -800,14 +940,14 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
             <span>+ Add Line Item</span>
           </button>
 
-          {isQuotation && (
+          {allowCustom && (
             <button
               type="button"
               onClick={() => handleOpenCustomModal()}
               className="w-full sm:w-auto min-h-[44px] sm:min-h-0 justify-center px-4 py-2.5 sm:py-2 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60 rounded-xl text-xs font-extrabold flex items-center gap-2 transition-colors cursor-pointer shadow-sm active:scale-[0.98]"
             >
               <Sparkles className="w-4 h-4 text-amber-500" />
-              <span>+ Add Custom Product</span>
+              <span>{isCounterSale ? '+ Quick Add Custom Product' : '+ Add Custom Product'}</span>
             </button>
           )}
         </div>
@@ -825,21 +965,27 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
         </div>
       </div>
 
-      {/* CUSTOM PRODUCT MODAL (QUOTATION MODULE) */}
+      {/* CUSTOM PRODUCT MODAL */}
       <Modal
         isOpen={customModalOpen}
         onClose={() => setCustomModalOpen(false)}
-        title={customTargetIndex !== null ? 'Edit Custom Quotation Product' : 'Add Custom Quotation Product'}
+        title={
+          customTargetIndex !== null
+            ? 'Edit Custom Item'
+            : isCounterSale
+            ? 'Quick Add Custom Product to Bill'
+            : 'Add Custom Quotation Product'
+        }
         maxWidth="lg"
       >
         <form onSubmit={handleSaveCustomProduct} className="space-y-4 py-1 text-xs">
           <div className="bg-amber-50 dark:bg-amber-950/40 p-3 rounded-xl border border-amber-200 dark:border-amber-900/60 text-amber-800 dark:text-amber-300">
             <p className="font-bold flex items-center gap-1.5 text-xs">
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>Non-Catalog Item (Quotation Only)</span>
+              <span>Non-Inventory Item (Bill Only)</span>
             </p>
             <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">
-              This custom product exists only inside this quotation. It does not create inventory records or require available stock.
+              This custom item is billed only on this transaction. It does not create catalog records or deduct inventory stock.
             </p>
           </div>
 
@@ -854,70 +1000,72 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                 required
                 value={customForm.name}
                 onChange={(e) => setCustomForm({ ...customForm, name: e.target.value })}
-                placeholder="e.g. Sony WH-1000XM6"
+                placeholder="e.g. Loose Rice / Misc Hardware"
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
-                Description (Optional)
-              </label>
-              <textarea
-                rows={2}
-                value={customForm.description}
-                onChange={(e) => setCustomForm({ ...customForm, description: e.target.value })}
-                placeholder="e.g. Color: Black, 1-Year International Warranty"
-                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
-                  Part Number (Optional)
+                  Unit <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  value={RETAIL_UNIT_OPTIONS.includes(customForm.unit as any) ? customForm.unit : '__custom__'}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val !== '__custom__') {
+                      setCustomForm({ ...customForm, unit: val });
+                    }
+                  }}
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {RETAIL_UNIT_OPTIONS.map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
+                  Part / Item Code (Optional)
                 </label>
                 <input
                   type="text"
                   value={customForm.partNumber}
                   onChange={(e) => setCustomForm({ ...customForm, partNumber: e.target.value })}
-                  placeholder="e.g. SNY-WH-006"
+                  placeholder="Optional code"
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono font-bold text-slate-900 dark:text-slate-100"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
-                  Unit
-                </label>
-                <input
-                  type="text"
-                  value={customForm.unit}
-                  onChange={(e) => setCustomForm({ ...customForm, unit: e.target.value })}
-                  placeholder="Pcs, Box, Set..."
-                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
                 <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
                   Quantity <span className="text-rose-500">*</span>
                 </label>
                 <input
                   type="number"
-                  min="1"
+                  min="0.01"
+                  step="any"
                   required
                   value={customForm.quantity || ''}
-                  onChange={(e) => setCustomForm({ ...customForm, quantity: Math.max(1, parseInt(e.target.value) || 1) })}
+                  onChange={(e) =>
+                    setCustomForm({
+                      ...customForm,
+                      quantity: Math.max(0.01, parseFloat(e.target.value) || 0),
+                    })
+                  }
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-center"
                 />
               </div>
 
               <div>
                 <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
-                  Rate ({currency}) <span className="text-rose-500">*</span>
+                  Selling Price ({currency}) <span className="text-rose-500">*</span>
                 </label>
                 <input
                   type="number"
@@ -925,7 +1073,12 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
                   step="0.01"
                   required
                   value={customForm.rate || ''}
-                  onChange={(e) => setCustomForm({ ...customForm, rate: Math.max(0, parseFloat(e.target.value) || 0) })}
+                  onChange={(e) =>
+                    setCustomForm({
+                      ...customForm,
+                      rate: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
                   placeholder="0.00"
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right"
                 />
@@ -933,14 +1086,36 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
 
               <div>
                 <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
-                  Tax Rate (%)
+                  Discount ({currency})
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={customForm.discountAmount || ''}
+                  onChange={(e) =>
+                    setCustomForm({
+                      ...customForm,
+                      discountAmount: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  placeholder="0.00"
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
+                  Tax / GST (%)
                 </label>
                 <select
                   value={customForm.taxPercent}
-                  onChange={(e) => setCustomForm({ ...customForm, taxPercent: parseInt(e.target.value, 10) || 0 })}
+                  onChange={(e) =>
+                    setCustomForm({ ...customForm, taxPercent: parseFloat(e.target.value) || 0 })
+                  }
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 text-right cursor-pointer"
                 >
-                  {ALLOWED_TAX_RATES.map((rate) => (
+                  {taxChoices.map((rate) => (
                     <option key={rate} value={rate}>
                       {rate}%
                     </option>
@@ -949,16 +1124,33 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
               </div>
             </div>
 
+            <div>
+              <label className="block text-[10px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
+                Description (Optional)
+              </label>
+              <input
+                type="text"
+                value={customForm.description}
+                onChange={(e) => setCustomForm({ ...customForm, description: e.target.value })}
+                placeholder="e.g. Loose rice / Brand / Specs"
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+
             {/* Calculated Total Card */}
             <div className="p-3 bg-slate-100 dark:bg-slate-800/60 rounded-xl flex items-center justify-between text-xs">
               <span className="font-bold text-slate-600 dark:text-slate-400">Calculated Line Total:</span>
               <span className="font-black text-sm text-slate-900 dark:text-slate-100">
                 {currency}
-                {(
-                  (customForm.quantity || 1) *
-                  (customForm.rate || 0) *
-                  (1 + (customForm.taxPercent || 0) / 100)
-                ).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {(() => {
+                  const gross = (customForm.quantity || 0) * (customForm.rate || 0);
+                  const afterDisc = Math.max(0, gross - (customForm.discountAmount || 0));
+                  const afterTax = afterDisc * (1 + (customForm.taxPercent || 0) / 100);
+                  return afterTax.toLocaleString('en-IN', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  });
+                })()}
               </span>
             </div>
           </div>
@@ -975,7 +1167,7 @@ export const ProductLineItemsTable: React.FC<ProductLineItemsTableProps> = ({
               type="submit"
               className="px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl shadow-md shadow-blue-600/30 cursor-pointer"
             >
-              {customTargetIndex !== null ? 'Update Item' : 'Add to Quotation'}
+              {customTargetIndex !== null ? 'Update Item' : 'Add to Bill'}
             </button>
           </div>
         </form>

@@ -23,6 +23,7 @@ import type {
   DaybookTransaction,
 } from '../../types';
 import { isValidUuid } from '../../lib/supabaseError';
+import { normalizeBarcode } from '../../lib/barcodeUtils';
 import { calculateInvoiceFinancials } from '../financialCalculationService';
 import { normalizeToYyyyMmDd } from '../../lib/dateRange';
 export interface DbWorkspace {
@@ -383,7 +384,6 @@ export function toDbProduct(prod: Partial<Product>, workspaceId: string): Partia
     name,
     part_number: partNumber || undefined,
     sku,
-    barcode: prod.barcode || undefined,
     category_id: prod.categoryId || undefined,
     supplier_id: prod.supplierId || undefined,
     unit: prod.unit || 'Piece',
@@ -396,6 +396,15 @@ export function toDbProduct(prod: Partial<Product>, workspaceId: string): Partia
     location: prod.location ? prod.location.trim() : undefined,
     description: prod.description || prod.notes || undefined,
   };
+
+  // Preserve existing barcode when undefined on partial updates;
+  // allow explicit null or empty string to clear barcode cleanly without storing "".
+  if ('barcode' in prod && prod.barcode !== undefined) {
+    const trimmedBarcode = typeof prod.barcode === 'string'
+      ? normalizeBarcode(prod.barcode)
+      : '';
+    payload.barcode = trimmedBarcode ? trimmedBarcode : null;
+  }
 
   if (isValidUuid(workspaceId)) {
     payload.workspace_id = workspaceId;
@@ -655,16 +664,36 @@ export function fromDbInvoice(row: any): Invoice {
 }
 
 export function fromDbCounterSaleItem(row: any): CounterSaleItem {
+  const prodId = row.product_id || row.productId || undefined;
+  const rawQty = Number(row.quantity) || 0;
+  const rawRate = Number(row.rate) || 0;
+  const discountAmount = Number(row.discount_amount ?? row.discountAmount) || 0;
+  const taxPercent = Number(row.tax_percent ?? row.taxPercent) || 0;
+  const taxAmount = Number(row.tax_amount ?? row.taxAmount) || 0;
+  const itemType = (row.item_type || row.itemType || (prodId ? 'product' : 'custom')) as 'product' | 'custom';
+  const stockQuantityDeducted =
+    row.stock_quantity_deducted !== undefined || row.stockQuantityDeducted !== undefined
+      ? Number(row.stock_quantity_deducted ?? row.stockQuantityDeducted)
+      : prodId && itemType !== 'custom'
+      ? rawQty
+      : 0;
+
   return {
     id: row.id,
     counterSaleId: row.counter_sale_id || row.counterSaleId || '',
-    productId: row.product_id || row.productId || '',
+    productId: prodId,
+    itemType,
     stockReceiptId: row.stock_receipt_id || row.stockReceiptId || undefined,
     productNameSnapshot: row.product_name_snapshot || row.productNameSnapshot || row.product_name || row.productName || 'Product',
     partNumberSnapshot: row.part_number_snapshot || row.partNumberSnapshot || row.part_number || row.partNumber || '',
-    quantity: Number(row.quantity) || 0,
-    rate: Number(row.rate) || 0,
-    amount: Number(row.amount) || (Number(row.quantity) || 0) * (Number(row.rate) || 0),
+    unit: row.unit || 'Piece',
+    quantity: rawQty,
+    stockQuantityDeducted,
+    rate: rawRate,
+    discountAmount,
+    taxPercent,
+    taxAmount,
+    amount: row.amount !== undefined && row.amount !== null ? Number(row.amount) : Math.max(0, rawQty * rawRate - discountAmount) + taxAmount,
     buyPriceSnapshot: row.buy_price_snapshot !== undefined ? Number(row.buy_price_snapshot) : undefined,
     createdAt: row.created_at || new Date().toISOString(),
   };
@@ -673,6 +702,13 @@ export function fromDbCounterSaleItem(row: any): CounterSaleItem {
 export function fromDbCounterSale(row: any): CounterSale {
   const rawItems = row.counter_sale_items || row.items || [];
   const mappedItems = Array.isArray(rawItems) ? rawItems.map((item: any) => fromDbCounterSaleItem(item)) : [];
+  const derivedItemTax = mappedItems.reduce((sum, i) => sum + (Number(i.taxAmount) || 0), 0);
+  const taxAmount =
+    row.tax_amount !== undefined && row.tax_amount !== null
+      ? Number(row.tax_amount)
+      : row.taxAmount !== undefined && row.taxAmount !== null
+      ? Number(row.taxAmount)
+      : derivedItemTax;
 
   return {
     id: row.id,
@@ -688,6 +724,7 @@ export function fromDbCounterSale(row: any): CounterSale {
     discountType: (row.discount_type || row.discountType || 'fixed') as any,
     discountValue: Number(row.discount_value || row.discountValue) || 0,
     discountAmount: Number(row.discount_amount || row.discountAmount) || 0,
+    taxAmount,
     finalTotal: Number(row.final_total || row.finalTotal) || Number(row.subtotal) || 0,
     status: (row.status as any) || 'COMPLETED',
     items: mappedItems,

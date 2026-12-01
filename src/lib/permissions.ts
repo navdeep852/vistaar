@@ -16,6 +16,7 @@ export type Permission =
   // Sales & Quotations
   | 'sales.create_invoice'
   | 'sales.create_counter_sale'
+  | 'sales.override_price'
   | 'sales.view_invoices'
   | 'quotation.create'
   | 'quotation.view'
@@ -84,6 +85,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
     'inventory.edit_receipt',
     'sales.create_invoice',
     'sales.create_counter_sale',
+    'sales.override_price',
     'sales.view_invoices',
     'quotation.create',
     'quotation.view',
@@ -125,6 +127,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
     'inventory.receive_stock',
     'sales.create_invoice',
     'sales.create_counter_sale',
+    'sales.override_price',
     'sales.view_invoices',
     'quotation.create',
     'quotation.view',
@@ -155,6 +158,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
     'inventory.receive_stock',
     'sales.create_invoice',
     'sales.create_counter_sale',
+    'sales.override_price',
     'sales.view_invoices',
     'quotation.create',
     'quotation.view',

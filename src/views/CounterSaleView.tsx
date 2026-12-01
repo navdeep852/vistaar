@@ -27,6 +27,14 @@ import {
   Clock,
   Download,
   Printer,
+  Barcode,
+  Camera,
+  Smartphone,
+  Sparkles,
+  Wifi,
+  QrCode,
+  Share2,
+  Receipt,
 } from 'lucide-react';
 import { DocumentRenderer, DocumentRendererProps } from '../components/DocumentRenderer';
 import {
@@ -34,7 +42,10 @@ import {
   documentDataToRendererProps,
 } from '../services/document/documentData';
 import { saveDocumentPdf } from '../services/document/pdfService';
-import { printDocument } from '../services/printService';
+import { printDocument, printCounterSaleThermalReceipt } from '../services/printService';
+import { platformPrintService, getPlatformInfo } from '../platform';
+import { hasCurrentUserPermission } from '../lib/permissions';
+import { auditLogService } from '../services/supabase/auditLogService';
 import { counterSaleService, productService, customerService, inventoryService } from '../services/supabase';
 import {
   CounterSale,
@@ -56,6 +67,33 @@ import { useBranch } from '../context/BranchContext';
 import { CounterSaleDetailsModal } from '../components/CounterSaleDetailsModal';
 import { store } from '../services/store';
 import { getIstTodayString, normalizeToYyyyMmDd } from '../lib/dateRange';
+import { BarcodeScanner, BarcodeScanOutcome } from '../components/BarcodeScanner';
+import { QuickAddProductModal } from '../components/purchase/QuickAddProductModal';
+import { PosBrowseProductsModal } from '../components/PosBrowseProductsModal';
+import { ConnectPhoneScannerModal } from '../components/ConnectPhoneScannerModal';
+import { PairToDesktopModal } from '../components/PairToDesktopModal';
+import {
+  phoneScannerService,
+  PosScannerPairingSession,
+} from '../services/supabase/phoneScannerService';
+import { PhoneScannerSessionStatus } from '../lib/phoneScannerUtils';
+import {
+  calculateConvertedUnitPrice,
+  calculateStockDeductionQuantity,
+  formatDisplayUnit,
+  roundCurrency,
+  roundQuantity,
+} from '../lib/unitConversion';
+import {
+  normalizeBarcode,
+  findProductByBarcode as findBarcodeProductInList,
+  isDuplicateScanWithinCooldown,
+} from '../lib/barcodeUtils';
+import {
+  applyProductSelectionToLineItems,
+  getProductDisplayName,
+  getProductStock,
+} from '../lib/productHelpers';
 
 type DateFilterType = 'ALL' | 'TODAY' | 'WEEK' | 'MONTH';
 
@@ -111,14 +149,112 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
 
   // Line Items State
   const [lineItems, setLineItems] = useState<LineItemRow[]>([]);
+  const lineItemsRef = React.useRef<LineItemRow[]>([]);
   const [usesPartNumber, setUsesPartNumber] = useState<boolean>(false);
   const [productSearch, setProductSearch] = useState('');
+
+  // Barcode Scanning State (Camera + USB/Bluetooth Hardware + Remote Phone Scanner)
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [browseProductsOpen, setBrowseProductsOpen] = useState(false);
+  const [customItemTrigger, setCustomItemTrigger] = useState(0);
+  const [hardwareBarcodeInput, setHardwareBarcodeInput] = useState('');
+  const [unknownBarcodePrompt, setUnknownBarcodePrompt] = useState<string | null>(null);
+  const [quickRegisterBarcode, setQuickRegisterBarcode] = useState<string | null>(null);
+  const hardwareBarcodeInputRef = React.useRef<HTMLInputElement | null>(null);
+  const lastHardwareScanRef = React.useRef<{ barcode: string; timestamp: number } | null>(null);
+  const section3Ref = React.useRef<HTMLDivElement | null>(null);
+  const lineItemsWrapperRef = React.useRef<HTMLDivElement | null>(null);
+
+  // Remote Phone Scanner Pairing State
+  const platformInfo = getPlatformInfo();
+  const isAndroidPOS = platformInfo.isAndroid || platformInfo.isNativeMobile;
+  const canOverridePrice = hasCurrentUserPermission('sales.override_price');
+
+  const [phoneScannerModalOpen, setPhoneScannerModalOpen] = useState(false);
+  const [pairToDesktopOpen, setPairToDesktopOpen] = useState(false);
+  const [phoneSession, setPhoneSession] = useState<PosScannerPairingSession | null>(null);
+  const [phoneSessionStatus, setPhoneSessionStatus] = useState<PhoneScannerSessionStatus>('disconnected');
+  const [phoneSyncHealth, setPhoneSyncHealth] = useState<'realtime' | 'polling' | 'reconnecting'>('realtime');
+  const [phoneConnectedDevice, setPhoneConnectedDevice] = useState<string | undefined>(undefined);
+  const [phoneScannedCount, setPhoneScannedCount] = useState(0);
+  const [phoneLastBarcode, setPhoneLastBarcode] = useState<string | undefined>(undefined);
+  const [isCreatingPhoneSession, setIsCreatingPhoneSession] = useState(false);
+  const [phoneScannerError, setPhoneScannerError] = useState<string | null>(null);
+  const handleBarcodeLookupRef = React.useRef<(rawCode: string) => Promise<BarcodeScanOutcome>>(async () => ({
+    status: 'error',
+    barcode: '',
+    message: 'Not initialized',
+  }));
+
+  useEffect(() => {
+    lineItemsRef.current = lineItems;
+  }, [lineItems]);
+
+  useEffect(() => {
+    if (!isCreatingSale) {
+      setScannerOpen(false);
+      setBrowseProductsOpen(false);
+      setPhoneScannerModalOpen(false);
+      setPairToDesktopOpen(false);
+      if (phoneSession && (phoneSessionStatus === 'waiting' || phoneSessionStatus === 'connected')) {
+        phoneScannerService.disconnectPairingSession(phoneSession.sessionId).catch(() => {});
+        setPhoneSessionStatus('disconnected');
+        setPhoneSession(null);
+      }
+    }
+  }, [isCreatingSale]);
+
+  // Desktop keyboard shortcuts: F2 focuses barcode scanner input, F3 opens Browse Products
+  useEffect(() => {
+    if (!isCreatingSale || isAndroidPOS) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        hardwareBarcodeInputRef.current?.focus();
+      } else if (e.key === 'F3') {
+        e.preventDefault();
+        setBrowseProductsOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isCreatingSale, isAndroidPOS]);
+
+  useEffect(() => {
+    if (!phoneSession?.sessionId) return;
+    if (phoneSessionStatus === 'disconnected' || phoneSessionStatus === 'expired') return;
+
+    const unsubscribe = phoneScannerService.subscribeToPairingSession(
+      phoneSession.sessionId,
+      phoneSession.expiresAt,
+      {
+        onStatusChange: (nextStatus, deviceLabel) => {
+          setPhoneSessionStatus(nextStatus);
+          if (deviceLabel) setPhoneConnectedDevice(deviceLabel);
+        },
+        onBarcodeReceived: (event) => {
+          setPhoneScannedCount((c) => c + 1);
+          setPhoneLastBarcode(event.barcode);
+          handleBarcodeLookupRef.current(event.barcode);
+        },
+        onConnectionHealthChange: (health) => {
+          setPhoneSyncHealth(health);
+        },
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [phoneSession?.sessionId, phoneSession?.expiresAt, phoneSessionStatus]);
 
   // Active Target Records
   const [createdSale, setCreatedSale] = useState<CounterSale | null>(null);
   const [activeSale, setActiveSale] = useState<CounterSale | null>(null);
   const [activeStockMovements, setActiveStockMovements] = useState<StockMovement[]>([]);
-  const [mobileViewMode, setMobileViewMode] = useState<'table' | 'cards'>('table');
+  const [mobileViewMode, setMobileViewMode] = useState<'table' | 'cards'>(() =>
+    getPlatformInfo().isNativeMobile ? 'cards' : 'table'
+  );
 
   const refreshData = async () => {
     const effectiveBranchId = currentBranch?.id;
@@ -176,8 +312,9 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
     }
   };
 
-  // Handlers: Open Full-Screen Counter Sale Workspace
-  const handleOpenWorkspace = () => {
+  const handleOpenWorkspaceWithAction = (
+    action?: 'scan' | 'browse' | 'custom' | 'connect_phone'
+  ) => {
     setCustName('Walk-in Customer');
     setCustPhone('');
     setSelectedCustomerId('');
@@ -187,7 +324,7 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
     setDiscountType('fixed');
     setDiscountValue('');
     setNotes('');
-    setLineItems([
+    const initialRows: LineItemRow[] = [
       {
         productName: '',
         partNumber: '',
@@ -199,8 +336,209 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
         discountAmount: 0,
         availableStock: 0,
       },
-    ]);
+    ];
+    setLineItems(initialRows);
+    lineItemsRef.current = initialRows;
+    setUnknownBarcodePrompt(null);
+    setHardwareBarcodeInput('');
+    setScannerOpen(action === 'scan');
+    setBrowseProductsOpen(action === 'browse');
     setIsCreatingSale(true);
+    if (action === 'custom') {
+      setTimeout(() => setCustomItemTrigger((c) => c + 1), 60);
+    } else if (action === 'connect_phone') {
+      setTimeout(() => {
+        void handleOpenPhoneScannerModal();
+      }, 60);
+    }
+  };
+
+  // Handlers: Open Full-Screen Counter Sale Workspace
+  const handleOpenWorkspace = () => {
+    handleOpenWorkspaceWithAction();
+  };
+
+  // Canonical POS product addition handler shared by Camera Scanner, Browse Products, Phone Scanner & USB/Bluetooth Scanner
+  const handleSelectProduct = async (product: Product, requestedQuantity?: number): Promise<BarcodeScanOutcome> => {
+    const displayName = getProductDisplayName(product);
+    const barcodeStr = normalizeBarcode(product.barcode);
+    let availableStock = getProductStock(product);
+
+    // Verify authoritative branch stock online when available
+    try {
+      const liveStock = await productService.getProductAvailableStock(product.id, currentBranch?.id);
+      if (typeof liveStock === 'number' && !isNaN(liveStock)) {
+        availableStock = liveStock;
+      }
+    } catch {
+      // Fall back to preloaded product stock if offline
+    }
+
+    const enrichedProduct: Product = {
+      ...product,
+      currentStock: availableStock,
+    };
+
+    const result = applyProductSelectionToLineItems(lineItemsRef.current, enrichedProduct, {
+      isInvoiceTaxEnabled: false,
+      enforceStockCap: true,
+      requestedQuantity,
+    });
+
+    if (result.action === 'rejected_out_of_stock') {
+      const msg = `"${displayName}" is out of stock (0 available in this branch).`;
+      showToast(msg, 'error');
+      return {
+        status: 'out_of_stock',
+        barcode: barcodeStr,
+        productName: displayName,
+        message: msg,
+      };
+    }
+
+    if (result.action === 'rejected_insufficient_stock') {
+      const msg = `Cannot add more "${displayName}" — only ${result.availableStock} ${product.unit || 'Piece'} available in stock.`;
+      showToast(msg, 'error');
+      return {
+        status: 'out_of_stock',
+        barcode: barcodeStr,
+        productName: displayName,
+        quantity: result.newQuantity,
+        message: msg,
+      };
+    }
+
+    lineItemsRef.current = result.items;
+    setLineItems(result.items);
+    setUnknownBarcodePrompt(null);
+
+    const msg =
+      result.action === 'incremented'
+        ? `"${displayName}" quantity updated to ${result.newQuantity}.`
+        : `Added "${displayName}" to POS cart (Qty: ${result.newQuantity}).`;
+    showToast(msg, result.action === 'incremented' ? 'info' : 'success');
+
+    return {
+      status: result.action,
+      barcode: barcodeStr,
+      productName: displayName,
+      quantity: result.newQuantity,
+      message: msg,
+    };
+  };
+
+  // Shared lookup handler for Camera BarcodeScanner, Remote Phone Scanner, and USB/Bluetooth keyboard scanners
+  const handleBarcodeLookup = async (rawCode: string): Promise<BarcodeScanOutcome> => {
+    const normalized = normalizeBarcode(rawCode);
+    if (!normalized) {
+      return {
+        status: 'error',
+        barcode: '',
+        message: 'Empty barcode received.',
+      };
+    }
+
+    let matched = findBarcodeProductInList(products, normalized);
+    if (!matched) {
+      const lookupRes = await productService.findProductByBarcode(normalized, currentBranch?.id);
+      if (lookupRes.product) {
+        matched = lookupRes.product;
+      }
+    }
+
+    if (!matched) {
+      setUnknownBarcodePrompt(normalized);
+      const msg = `No product in this workspace matches barcode "${normalized}". Register it manually or search catalog.`;
+      showToast(`Unknown Barcode: ${normalized}`, 'error');
+      return {
+        status: 'unknown',
+        barcode: normalized,
+        message: msg,
+      };
+    }
+
+    const outcome = await handleSelectProduct(matched);
+    return {
+      ...outcome,
+      barcode: outcome.barcode || normalized,
+    };
+  };
+
+  useEffect(() => {
+    handleBarcodeLookupRef.current = handleBarcodeLookup;
+  });
+
+  const handleStartPhoneScannerSession = async () => {
+    setIsCreatingPhoneSession(true);
+    setPhoneScannerError(null);
+    if (phoneSession && (phoneSessionStatus === 'waiting' || phoneSessionStatus === 'connected')) {
+      await phoneScannerService.disconnectPairingSession(phoneSession.sessionId).catch(() => {});
+    }
+
+    const res = await phoneScannerService.createPairingSession(currentBranch?.id, 15);
+    setIsCreatingPhoneSession(false);
+
+    if (!res.success || !res.session) {
+      setPhoneScannerError(res.error || 'Unable to start phone scanner session.');
+      setPhoneSessionStatus('disconnected');
+      return;
+    }
+
+    setPhoneSession(res.session);
+    setPhoneSessionStatus(res.session.status);
+    setPhoneConnectedDevice(undefined);
+    setPhoneScannedCount(0);
+    setPhoneLastBarcode(undefined);
+  };
+
+  const handleOpenPhoneScannerModal = async () => {
+    setPhoneScannerModalOpen(true);
+    if (!phoneSession || phoneSessionStatus === 'disconnected' || phoneSessionStatus === 'expired') {
+      await handleStartPhoneScannerSession();
+    }
+  };
+
+  const handleDisconnectPhoneScanner = async () => {
+    if (phoneSession) {
+      await phoneScannerService.disconnectPairingSession(phoneSession.sessionId);
+    }
+    setPhoneSessionStatus('disconnected');
+    setPhoneSession(null);
+    setPhoneConnectedDevice(undefined);
+    showToast('Phone scanner disconnected', 'info');
+  };
+
+  const handleHardwareBarcodeSubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleaned = normalizeBarcode(hardwareBarcodeInput);
+    if (!cleaned) return;
+
+    setHardwareBarcodeInput('');
+
+    // Brief 600ms debounce to ignore accidental double-Enter bursts from hardware scanners
+    if (isDuplicateScanWithinCooldown(lastHardwareScanRef.current, cleaned, 600)) {
+      return;
+    }
+    lastHardwareScanRef.current = { barcode: cleaned, timestamp: Date.now() };
+
+    await handleBarcodeLookup(cleaned);
+    hardwareBarcodeInputRef.current?.focus();
+  };
+
+  const handleFallbackToManualSearch = () => {
+    lineItemsWrapperRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => {
+      const inputs = lineItemsWrapperRef.current?.querySelectorAll('input[type="text"], input:not([type="number"])');
+      if (inputs) {
+        for (const el of Array.from(inputs)) {
+          const inputEl = el as HTMLInputElement;
+          if (inputEl.offsetParent !== null) {
+            inputEl.focus();
+            break;
+          }
+        }
+      }
+    }, 150);
   };
 
   // Handlers: Cancel / Close Workspace with Unsaved Check
@@ -221,17 +559,31 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
   };
 
 
-  // Calculations (ignores empty rows)
+  // Calculations (ignores empty rows; supports custom items, line discounts, GST & fractional quantities)
   const validLineItems = lineItems.filter((i) => !isEmptyLineItem(i));
-  const subtotal = validLineItems.reduce((acc, item) => acc + ((item.quantity || 0) * (item.sellingPrice || 0)), 0);
+  const subtotal = roundCurrency(
+    validLineItems.reduce((acc, item) => acc + (item.quantity || 0) * (item.sellingPrice || 0), 0)
+  );
+  const lineDiscountTotal = roundCurrency(
+    validLineItems.reduce((acc, item) => acc + Math.max(0, Number(item.discountAmount) || 0), 0)
+  );
+  const netAfterLineDiscounts = roundCurrency(Math.max(0, subtotal - lineDiscountTotal));
+  const taxAmount = roundCurrency(
+    validLineItems.reduce((acc, item) => {
+      const lineGross = (item.quantity || 0) * (item.sellingPrice || 0);
+      const lineNet = Math.max(0, lineGross - Math.max(0, Number(item.discountAmount) || 0));
+      return acc + (lineNet * Math.max(0, Number(item.taxPercent) || 0)) / 100;
+    }, 0)
+  );
   const rawDiscountVal = parseFloat(discountValue) || 0;
-  let discountAmount = 0;
+  let billDiscountAmount = 0;
   if (discountType === 'percentage') {
-    discountAmount = (subtotal * rawDiscountVal) / 100;
+    billDiscountAmount = roundCurrency((netAfterLineDiscounts * rawDiscountVal) / 100);
   } else {
-    discountAmount = rawDiscountVal;
+    billDiscountAmount = roundCurrency(rawDiscountVal);
   }
-  const finalTotal = Math.max(0, subtotal - discountAmount);
+  const discountAmount = roundCurrency(lineDiscountTotal + billDiscountAmount);
+  const finalTotal = roundCurrency(Math.max(0, subtotal - discountAmount + taxAmount));
 
   // Settlement Calculations
   const isCredit = paymentMethod === 'Credit / Udhari';
@@ -240,7 +592,7 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
     : amountReceivedStr === ''
     ? finalTotal
     : Math.max(0, parseFloat(amountReceivedStr) || 0);
-  const balanceAmount = Math.max(0, finalTotal - amountReceived);
+  const balanceAmount = roundCurrency(Math.max(0, finalTotal - amountReceived));
 
   // Validation Check
   const validationErrors: string[] = [];
@@ -250,19 +602,64 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
   }
 
   if (validLineItems.length === 0) {
-    validationErrors.push('Select at least one product for the sale.');
+    validationErrors.push('Select at least one product or add a custom item for the sale.');
   }
 
+  const aggregatedStockDemand = new Map<string, { requested: number; available?: number; unit: string; name: string }>();
+
   validLineItems.forEach((item, idx) => {
-    if (!item.productId && item.productName?.trim()) {
-      validationErrors.push(`Row ${idx + 1} has not selected a valid catalog product.`);
+    const isCustom = item.itemType === 'custom' || !item.productId;
+    if (!item.productId && item.itemType !== 'custom' && item.productName?.trim()) {
+      validationErrors.push(`Row ${idx + 1} has not selected a valid catalog product or custom item.`);
     }
-    if (item.productId && item.quantity <= 0) {
-      validationErrors.push(`Quantity for "${item.productName}" must be greater than 0.`);
+    if (!item.productName?.trim()) {
+      validationErrors.push(`Row ${idx + 1} requires a product name.`);
     }
-    if (item.productId && item.availableStock !== undefined && item.quantity > item.availableStock) {
+    if ((item.quantity || 0) <= 0) {
+      validationErrors.push(`Quantity for "${item.productName || `Row ${idx + 1}`}" must be greater than 0.`);
+    }
+    if ((item.sellingPrice ?? 0) < 0) {
+      validationErrors.push(`Selling price for "${item.productName || `Row ${idx + 1}`}" cannot be negative.`);
+    }
+    if (!isCustom && item.productId && item.defaultSellingPrice !== undefined && !canOverridePrice) {
+      const baseInvUnit = item.inventoryUnit || item.unit || 'Piece';
+      const activeUnit = item.unit || baseInvUnit;
+      const expectedCatalog = calculateConvertedUnitPrice(
+        item.defaultSellingPrice,
+        baseInvUnit,
+        activeUnit
+      );
+      if (Math.abs((item.sellingPrice || 0) - expectedCatalog) > 1.0) {
+        validationErrors.push(
+          `Selling price override for "${item.productName}" requires Manager, Admin, or Owner permission.`
+        );
+      }
+    }
+    if (!isCustom && item.productId) {
+      const baseInvUnit = item.inventoryUnit || item.unit || 'Piece';
+      const deductQty = calculateStockDeductionQuantity(
+        item.quantity,
+        item.unit || baseInvUnit,
+        baseInvUnit
+      );
+      const existingDemand = aggregatedStockDemand.get(item.productId) || {
+        requested: 0,
+        available: item.availableStock,
+        unit: baseInvUnit,
+        name: item.productName,
+      };
+      existingDemand.requested = roundQuantity(existingDemand.requested + deductQty, 4);
+      if (item.availableStock !== undefined) {
+        existingDemand.available = item.availableStock;
+      }
+      aggregatedStockDemand.set(item.productId, existingDemand);
+    }
+  });
+
+  aggregatedStockDemand.forEach(({ requested, available, unit, name }) => {
+    if (available !== undefined && requested > available) {
       validationErrors.push(
-        `Insufficient stock for "${item.productName}". Requested ${item.quantity}, but only ${item.availableStock} units are available.`
+        `Insufficient stock for "${name}". Requested ${requested} ${unit}, but only ${available} ${unit} available.`
       );
     }
   });
@@ -271,7 +668,7 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
     validationErrors.push(`Discount (${formatCurrency(discountAmount)}) cannot exceed Subtotal.`);
   }
 
-  if (!isCredit && amountReceived > finalTotal) {
+  if (!isCredit && amountReceived > finalTotal + 0.01) {
     validationErrors.push(`Amount received (${formatCurrency(amountReceived)}) cannot exceed Final Total (${formatCurrency(finalTotal)}).`);
   }
 
@@ -290,21 +687,48 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
       return;
     }
 
-    // Revalidate authoritative stock live before opening modal
+    // Revalidate authoritative stock live before opening modal (for catalog items in converted base units)
     try {
       let hasShortage = false;
+      const freshMap = new Map<string, number>();
       const refreshedItems = await Promise.all(
         lineItems.map(async (item) => {
-          if (!item.productId) return item;
-          const freshStock = await productService.getProductAvailableStock(item.productId, currentBranch?.id);
-          if (item.quantity > freshStock) {
-            hasShortage = true;
-            showToast(`Authoritative stock for "${item.productName}" is ${freshStock}. Requested ${item.quantity} exceeds available stock.`, 'error');
+          if (!item.productId || item.itemType === 'custom') return item;
+          let freshStock = freshMap.get(item.productId);
+          if (freshStock === undefined) {
+            freshStock = await productService.getProductAvailableStock(item.productId, currentBranch?.id);
+            freshMap.set(item.productId, freshStock);
           }
           return { ...item, availableStock: freshStock };
         })
       );
       setLineItems(refreshedItems);
+
+      const liveDemand = new Map<string, { req: number; avail: number; unit: string; name: string }>();
+      for (const item of refreshedItems) {
+        if (!item.productId || item.itemType === 'custom' || isEmptyLineItem(item)) continue;
+        const baseUnit = item.inventoryUnit || item.unit || 'Piece';
+        const deductQty = calculateStockDeductionQuantity(item.quantity, item.unit || baseUnit, baseUnit);
+        const cur = liveDemand.get(item.productId) || {
+          req: 0,
+          avail: item.availableStock ?? 0,
+          unit: baseUnit,
+          name: item.productName,
+        };
+        cur.req = roundQuantity(cur.req + deductQty, 4);
+        liveDemand.set(item.productId, cur);
+      }
+
+      for (const { req, avail, unit, name } of liveDemand.values()) {
+        if (req > avail) {
+          hasShortage = true;
+          showToast(
+            `Authoritative stock for "${name}" is ${avail} ${unit}. Requested ${req} ${unit} exceeds available stock.`,
+            'error'
+          );
+          break;
+        }
+      }
       if (hasShortage) return;
     } catch {
       // Proceed if network is unavailable
@@ -322,6 +746,41 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
     isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
+      const itemsToSubmit = lineItems
+        .filter((i) => !isEmptyLineItem(i))
+        .map((i) => {
+          const isCustom = i.itemType === 'custom' || !i.productId;
+          const matchedProd = i.productId ? products.find((p) => p.id === i.productId) : undefined;
+          const bPrice = isCustom ? 0 : Number((i as any).buyPrice ?? matchedProd?.buyPrice ?? 0);
+          const activeUnit = i.unit || matchedProd?.unit || 'Piece';
+          const baseInvUnit = i.inventoryUnit || matchedProd?.unit || activeUnit;
+          const deductQty = isCustom
+            ? 0
+            : calculateStockDeductionQuantity(i.quantity, activeUnit, baseInvUnit);
+          const lineGross = (i.quantity || 0) * (i.sellingPrice || 0);
+          const lineDisc = Math.max(0, Number(i.discountAmount) || 0);
+          const lineNet = Math.max(0, lineGross - lineDisc);
+          const lineTaxPct = Math.max(0, Number(i.taxPercent) || 0);
+          const lineTaxAmt = roundCurrency((lineNet * lineTaxPct) / 100);
+          const lineTotal = roundCurrency(lineNet + lineTaxAmt);
+
+          return {
+            productId: isCustom ? undefined : i.productId,
+            itemType: (isCustom ? 'custom' : 'product') as 'product' | 'custom',
+            productName: i.productName,
+            partNumber: i.partNumber || matchedProd?.partNumber || '',
+            unit: activeUnit,
+            quantity: i.quantity,
+            stockQuantityDeducted: deductQty,
+            rate: i.sellingPrice,
+            discountAmount: lineDisc,
+            taxPercent: lineTaxPct,
+            taxAmount: lineTaxAmt,
+            amount: lineTotal,
+            buyPriceSnapshot: bPrice,
+          };
+        });
+
       const res = await counterSaleService.createCounterSale({
         invoiceNumber,
         estimateRef: estimateRef || undefined,
@@ -334,6 +793,7 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
         discountType,
         discountValue: rawDiscountVal,
         discountAmount,
+        taxAmount,
         finalTotal,
         status: 'COMPLETED',
         paymentMethod,
@@ -342,20 +802,7 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
         paymentReference: paymentRef || undefined,
         paymentNotes: paymentNotes || undefined,
         notes,
-        items: lineItems
-          .filter((i) => i.productId)
-          .map((i) => {
-            const matchedProd = products.find((p) => p.id === i.productId);
-            const bPrice = Number((i as any).buyPrice ?? matchedProd?.buyPrice ?? 0);
-            return {
-              productId: i.productId!,
-              productName: i.productName,
-              partNumber: i.partNumber || matchedProd?.partNumber || '',
-              quantity: i.quantity,
-              rate: i.sellingPrice,
-              buyPriceSnapshot: bPrice,
-            };
-          }),
+        items: itemsToSubmit,
       });
 
       if (!res.success) throw new Error(res.error || 'Failed to record sale');
@@ -371,6 +818,29 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
       setIsCreatingSale(false);
       setSuccessModalOpen(true);
       showToast(`Counter Sale completed! Inventory stock updated.`, 'success');
+
+      // Audit price overrides safely in background
+      const overriddenRows = validLineItems.filter((item) => {
+        if (!item.productId || item.itemType === 'custom' || item.defaultSellingPrice === undefined) return false;
+        const baseUnit = item.inventoryUnit || item.unit || 'Piece';
+        const expected = calculateConvertedUnitPrice(item.defaultSellingPrice, baseUnit, item.unit || baseUnit);
+        return Math.abs((item.sellingPrice || 0) - expected) > 1.0;
+      });
+      if (overriddenRows.length > 0) {
+        auditLogService
+          .logSecurityEvent('PRICE_OVERRIDE', 'SUCCESS', {
+            invoiceNumber,
+            overriddenItems: overriddenRows.map((i) => ({
+              productId: i.productId,
+              productName: i.productName,
+              catalogPrice: i.defaultSellingPrice,
+              appliedPrice: i.sellingPrice,
+              unit: i.unit,
+            })),
+          })
+          .catch(() => {});
+      }
+
       refreshData();
     } catch (err: any) {
       showToast(err.message || 'Failed to complete counter sale', 'error');
@@ -425,12 +895,21 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
     setInvoicePreviewModalOpen(true);
   };
 
-  const handlePrintInvoice = (sale: CounterSale) => {
+  const handlePrintInvoice = async (sale: CounterSale) => {
     try {
-      printDocument(getCounterSaleRendererProps(sale));
+      await platformPrintService.printDocument(getCounterSaleRendererProps(sale));
     } catch (e) {
       console.error('Failed to trigger print:', e);
       showToast('Failed to trigger print dialog', 'error');
+    }
+  };
+
+  const handlePrintThermalReceipt = (sale: CounterSale, paperWidthMm: 80 | 58 = 80) => {
+    try {
+      printCounterSaleThermalReceipt(sale, store.getSettings(), paperWidthMm);
+    } catch (e) {
+      console.error('Failed to trigger thermal receipt print:', e);
+      showToast('Failed to open thermal receipt print dialog', 'error');
     }
   };
 
@@ -669,28 +1148,179 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
             </div>
 
             {/* SECTION 3: PRODUCTS & ITEMS */}
-            <div className="bg-white dark:bg-slate-900 p-5 sm:p-6 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-card space-y-4 w-full min-w-0 transition-colors">
-              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+            <div ref={section3Ref} className="bg-white dark:bg-slate-900 p-5 sm:p-6 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-card space-y-4 w-full min-w-0 transition-colors">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
                 <div className="flex items-center gap-2">
                   <div className="w-7 h-7 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center font-black text-xs shrink-0">
                     3
                   </div>
                   <h2 className="text-base font-extrabold text-slate-900 dark:text-slate-100">3. Products & Line Items</h2>
                 </div>
-                <span className="text-[11px] font-bold text-slate-400 dark:text-slate-500">
-                  {usesPartNumber ? 'Part Number Mode Active' : 'Part Number Optional'}
-                </span>
+
+                {isAndroidPOS ? (
+                  <div className="grid grid-cols-2 gap-2.5 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => setScannerOpen(true)}
+                      className="col-span-2 min-h-[48px] px-4 py-3 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-md shadow-blue-600/25 active:scale-[0.99] cursor-pointer"
+                    >
+                      <Camera className="w-4 h-4" />
+                      <span>Scan Barcode (Rear Camera)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBrowseProductsOpen(true)}
+                      className="min-h-[44px] px-3 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Search className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>Browse Catalog</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCustomItemTrigger((c) => c + 1)}
+                      className="min-h-[44px] px-3 py-2.5 rounded-2xl bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Quick Add Custom</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPairToDesktopOpen(true)}
+                      className="col-span-2 min-h-[44px] px-3 py-2.5 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/60 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>Pair Phone to Desktop POS</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setBrowseProductsOpen(true)}
+                      title="Browse inventory products (F3)"
+                      className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Search className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>Browse Products (F3)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCustomItemTrigger((c) => c + 1)}
+                      className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Quick Add Custom</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenPhoneScannerModal}
+                      className={`px-3 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                        phoneSessionStatus === 'connected'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border-indigo-200 dark:border-indigo-900/60 text-indigo-700 dark:text-indigo-300'
+                      }`}
+                    >
+                      {phoneSessionStatus === 'connected' ? (
+                        <Wifi className="w-3.5 h-3.5 text-emerald-500" />
+                      ) : (
+                        <Smartphone className="w-3.5 h-3.5" />
+                      )}
+                      <span>{phoneSessionStatus === 'connected' ? 'Phone Connected' : 'Connect Phone Scanner'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setScannerOpen(true)}
+                      className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm shadow-blue-600/20 transition-colors cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Scan Barcode</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
-              <ProductLineItemsTable
-                mode="counterSale"
-                items={lineItems}
-                onChange={(newItems) => setLineItems(newItems)}
-                currency="₹"
-                fallbackProducts={products}
-                usesPartNumber={usesPartNumber}
-                branchId={currentBranch?.id}
-              />
+              {/* USB / Bluetooth Hardware Barcode Scanner & Keyboard Input */}
+              <form
+                onSubmit={handleHardwareBarcodeSubmit}
+                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
+              >
+                <div className="relative flex-1 min-w-0">
+                  <Barcode className="w-4 h-4 text-blue-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    ref={hardwareBarcodeInputRef}
+                    type="text"
+                    value={hardwareBarcodeInput}
+                    onChange={(e) => setHardwareBarcodeInput(e.target.value)}
+                    placeholder="USB / Bluetooth scanner or enter barcode + Enter to add to cart..."
+                    className="w-full pl-9 pr-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    aria-label="Barcode scanner input"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <Barcode className="w-3.5 h-3.5" />
+                  <span>Add by Barcode</span>
+                </button>
+              </form>
+
+              {/* Unknown Barcode Notification Banner */}
+              {unknownBarcodePrompt && (
+                <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-amber-900 dark:text-amber-200">
+                        Unknown Barcode: <span className="font-mono">{unknownBarcodePrompt}</span>
+                      </p>
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                        This barcode is not assigned to any product in your current workspace.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setQuickRegisterBarcode(unknownBarcodePrompt)}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Register Product Manually</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUnknownBarcodePrompt(null)}
+                      className="p-1.5 rounded-xl text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
+                      aria-label="Dismiss unknown barcode banner"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div ref={lineItemsWrapperRef}>
+                <ProductLineItemsTable
+                  mode="counterSale"
+                  items={lineItems}
+                  onChange={(newItems) => {
+                    lineItemsRef.current = newItems;
+                    setLineItems(newItems);
+                  }}
+                  currency="₹"
+                  fallbackProducts={products}
+                  usesPartNumber={usesPartNumber}
+                  branchId={currentBranch?.id}
+                  openCustomTrigger={customItemTrigger}
+                  canEditPrice={canOverridePrice}
+                />
+                {!canOverridePrice && (
+                  <p className="mt-2 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    Catalog selling prices are locked for your role. Contact a Manager, Admin, or Owner to override product rates.
+                  </p>
+                )}
+              </div>
             </div>
 
             {/* SECTION 4: DISCOUNT & SUMMARY */}
@@ -756,6 +1386,32 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
                 <span className="text-xs font-extrabold text-slate-800 dark:text-slate-200 uppercase tracking-wider block">
                   Payment & Settlement
                 </span>
+
+                {isAndroidPOS && (
+                  <div className="grid grid-cols-4 gap-2">
+                    {(['Cash', 'UPI', 'Card', 'Credit / Udhari'] as const).map((methodOption) => (
+                      <button
+                        key={methodOption}
+                        type="button"
+                        onClick={() => {
+                          setPaymentMethod(methodOption);
+                          if (methodOption === 'Credit / Udhari') {
+                            setAmountReceivedStr('0');
+                          } else {
+                            setAmountReceivedStr(String(finalTotal));
+                          }
+                        }}
+                        className={`min-h-[42px] px-2 py-2 rounded-xl text-[11px] font-extrabold border transition-colors cursor-pointer ${
+                          paymentMethod === methodOption
+                            ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
+                            : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {methodOption === 'Credit / Udhari' ? 'Udhari' : methodOption}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 text-xs">
                   <div className="min-w-0">
@@ -864,7 +1520,7 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
                   <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
                     <div className="flex justify-between text-slate-600 dark:text-slate-400">
                       <span>Total Line Items:</span>
-                      <span className="font-bold text-slate-900 dark:text-slate-100">{lineItems.length} Products</span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100">{validLineItems.length} Items</span>
                     </div>
                     <div className="flex justify-between text-slate-600 dark:text-slate-400">
                       <span>Subtotal:</span>
@@ -874,6 +1530,12 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
                       <span>Discount:</span>
                       <span className="font-bold">-{formatCurrency(discountAmount)}</span>
                     </div>
+                    {taxAmount > 0 && (
+                      <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                        <span>Tax / GST:</span>
+                        <span className="font-bold text-slate-900 dark:text-slate-100">+{formatCurrency(taxAmount)}</span>
+                      </div>
+                    )}
                     <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center">
                       <span className="font-extrabold text-slate-900 dark:text-slate-100 text-sm">FINAL TOTAL:</span>
                       <span className="text-2xl font-black text-emerald-600 dark:text-emerald-400">{formatCurrency(finalTotal)}</span>
@@ -930,13 +1592,62 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
               </p>
             </div>
 
-            <button
-              onClick={handleOpenWorkspace}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/25 transition-all transform hover:-translate-y-0.5 active:translate-y-0 cursor-pointer"
-            >
-              <Plus className="w-5 h-5 stroke-[3]" />
-              <span>+ New Counter Sale</span>
-            </button>
+            <div className="flex flex-col sm:items-end gap-2.5 w-full sm:w-auto">
+              <button
+                type="button"
+                onClick={handleOpenWorkspace}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/25 transition-all transform hover:-translate-y-0.5 active:translate-y-0 cursor-pointer"
+              >
+                <Plus className="w-5 h-5 stroke-[3]" />
+                <span>+ New Counter Sale</span>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:justify-end">
+                <button
+                  type="button"
+                  onClick={() => handleOpenWorkspaceWithAction('scan')}
+                  className="flex-1 sm:flex-none min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Scan Barcode</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenWorkspaceWithAction('browse')}
+                  className="flex-1 sm:flex-none min-h-[40px] px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>Browse Products</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenWorkspaceWithAction('custom')}
+                  className="flex-1 sm:flex-none min-h-[40px] px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-amber-300 border border-white/15 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Quick Add</span>
+                </button>
+                {isAndroidPOS ? (
+                  <button
+                    type="button"
+                    onClick={() => setPairToDesktopOpen(true)}
+                    className="flex-1 sm:flex-none min-h-[40px] px-3.5 py-2 rounded-xl bg-indigo-500/30 hover:bg-indigo-500/40 text-indigo-100 border border-indigo-400/30 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    <span>Pair to Desktop POS</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenWorkspaceWithAction('connect_phone')}
+                    className="flex-1 sm:flex-none min-h-[40px] px-3.5 py-2 rounded-xl bg-indigo-500/30 hover:bg-indigo-500/40 text-indigo-100 border border-indigo-400/30 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>Connect Phone Scanner</span>
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* SALES SUMMARY METRICS CARDS */}
@@ -1315,23 +2026,47 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
           {/* Stock Impact Summary */}
           <div className="space-y-2">
             <span className="font-bold text-slate-500 dark:text-slate-400 uppercase block text-[11px]">Authoritative Stock Breakdown:</span>
-            {lineItems.filter((item) => item.productId).map((item, idx) => {
+            {validLineItems.map((item, idx) => {
+              const isCustom = item.itemType === 'custom' || !item.productId;
+              if (isCustom) {
+                return (
+                  <div key={`custom-${idx}`} className="flex justify-between items-center p-3 rounded-xl bg-amber-50/40 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50">
+                    <div>
+                      <span className="font-bold text-slate-900 dark:text-slate-100">{item.productName}</span>
+                      <span className="text-[10px] text-amber-700 dark:text-amber-300 block font-bold">
+                        Custom Non-Inventory Item
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="font-bold text-slate-900 dark:text-slate-100 block">
+                        {item.quantity} {item.unit || 'Piece'} × {formatCurrency(item.sellingPrice || 0)}
+                      </span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 block">No inventory deduction</span>
+                    </div>
+                  </div>
+                );
+              }
               const beforeSale = item.availableStock ?? 0;
-              const soldQty = item.quantity;
-              const afterSale = beforeSale - soldQty;
+              const baseUnit = item.inventoryUnit || item.unit || 'Piece';
+              const activeUnit = item.unit || baseUnit;
+              const deductQty = calculateStockDeductionQuantity(item.quantity, activeUnit, baseUnit);
+              const afterSale = roundQuantity(beforeSale - deductQty, 4);
               return (
-                <div key={item.productId || idx} className="flex justify-between items-center p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div key={`${item.productId}-${idx}`} className="flex justify-between items-center p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                   <div>
                     <span className="font-bold text-slate-900 dark:text-slate-100">{item.productName}</span>
                     <span className="text-[10px] text-slate-400 dark:text-slate-500 block font-mono">Part #: {item.partNumber || 'N/A'}</span>
                     <span className="text-[10px] text-slate-500 dark:text-slate-400 block mt-0.5">
-                      Available before sale: <strong className="text-slate-700 dark:text-slate-300 font-mono">{beforeSale}</strong>
+                      Available before sale: <strong className="text-slate-700 dark:text-slate-300 font-mono">{beforeSale} {baseUnit}</strong>
                     </span>
                   </div>
                   <div className="text-right">
-                    <span className="font-black text-rose-600 dark:text-rose-400 block">-{soldQty} {item.unit || 'Pcs'}</span>
+                    <span className="font-black text-rose-600 dark:text-rose-400 block">
+                      -{item.quantity} {activeUnit}
+                      {formatDisplayUnit(activeUnit) !== formatDisplayUnit(baseUnit) ? ` (-${deductQty} ${baseUnit})` : ''}
+                    </span>
                     <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-bold block">
-                      Expected after sale: <strong className="font-mono">{afterSale}</strong> units
+                      Expected after sale: <strong className="font-mono">{afterSale}</strong> {baseUnit}
                     </span>
                   </div>
                 </div>
@@ -1419,19 +2154,24 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
               <span className="font-extrabold text-slate-800 dark:text-slate-200 uppercase block text-[10px]">
                 Inventory Stock Updated:
               </span>
-              {(Array.isArray(createdSale?.items) ? createdSale.items : []).map((item) => {
-                const p = products.find((prod) => prod.id === item.productId);
+              {(Array.isArray(createdSale?.items) ? createdSale.items : []).map((item, idx) => {
+                const isCustom = item.itemType === 'custom' || !item.productId;
+                const p = item.productId ? products.find((prod) => prod.id === item.productId) : undefined;
                 const availNow = p ? (p.currentStock ?? (p as any).current_stock ?? 0) : 0;
                 return (
-                  <div key={item.id || `${item.productId}-${item.quantity}`} className="flex justify-between items-center py-1 border-b border-slate-100 dark:border-slate-800 last:border-0">
+                  <div key={item.id || `${item.productId || 'custom'}-${idx}`} className="flex justify-between items-center py-1 border-b border-slate-100 dark:border-slate-800 last:border-0">
                     <div>
                       <span className="font-bold text-slate-900 dark:text-slate-100">{item.productNameSnapshot || 'Product'}</span>
-                      <span className="text-[10px] text-slate-400 dark:text-slate-500 block font-mono">Part #: {item.partNumberSnapshot || 'N/A'}</span>
+                      <span className="text-[10px] text-slate-400 dark:text-slate-500 block font-mono">
+                        {isCustom ? 'Custom Item' : `Part #: ${item.partNumberSnapshot || 'N/A'}`}
+                      </span>
                     </div>
                     <div className="text-right">
-                      <span className="font-bold text-rose-600 dark:text-rose-400">Sold: {item.quantity}</span>
+                      <span className="font-bold text-rose-600 dark:text-rose-400">
+                        Sold: {item.quantity} {item.unit || ''}
+                      </span>
                       <span className="font-black text-emerald-600 dark:text-emerald-400 block text-xs">
-                        {availNow} units remaining
+                        {isCustom ? 'Custom (No stock change)' : `${availNow} units remaining`}
                       </span>
                     </div>
                   </div>
@@ -1456,11 +2196,32 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
                   setSuccessModalOpen(false);
                   handleViewInvoice(createdSale);
                 }}
-                className="px-4 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-500 flex items-center gap-1.5"
+                className="px-4 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-500 flex items-center gap-1.5 cursor-pointer"
               >
                 <FileText className="w-3.5 h-3.5" />
-                <span>View / Print Invoice</span>
+                <span>{isAndroidPOS ? 'Preview / Share PDF' : 'View / Print Invoice'}</span>
               </button>
+              {!isAndroidPOS && (
+                <button
+                  type="button"
+                  onClick={() => handlePrintThermalReceipt(createdSale, 80)}
+                  className="px-4 py-2.5 rounded-xl bg-slate-800 text-white font-bold text-xs hover:bg-slate-700 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Receipt className="w-3.5 h-3.5" />
+                  <span>Print 80mm Receipt</span>
+                </button>
+              )}
+              {isAndroidPOS && (
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadInvoice(createdSale)}
+                  disabled={isGeneratingPdf}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600 text-white font-bold text-xs hover:bg-indigo-500 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>{isGeneratingPdf ? 'Preparing...' : 'Share / Print PDF'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1498,14 +2259,34 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
                   Date: {formatDate(selectedSaleForInvoice.saleDate)} • Method: {selectedSaleForInvoice.paymentMethod || 'Cash'}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {!isAndroidPOS && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handlePrintThermalReceipt(selectedSaleForInvoice, 80)}
+                      className="px-3 py-2 rounded-xl bg-slate-900 dark:bg-slate-700 text-white text-xs font-bold hover:bg-slate-800 flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Receipt className="w-3.5 h-3.5" />
+                      <span>Thermal 80mm</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePrintThermalReceipt(selectedSaleForInvoice, 58)}
+                      className="px-3 py-2 rounded-xl bg-slate-700 text-white text-xs font-bold hover:bg-slate-600 flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Receipt className="w-3.5 h-3.5" />
+                      <span>58mm</span>
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
-                  onClick={() => handlePrintInvoice(selectedSaleForInvoice)}
+                  onClick={() => void handlePrintInvoice(selectedSaleForInvoice)}
                   className="px-3.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold hover:bg-slate-300 dark:hover:bg-slate-600 flex items-center gap-1.5 cursor-pointer transition-colors"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>Print</span>
+                  <span>{isAndroidPOS ? 'Android Print Service' : 'Print A4'}</span>
                 </button>
                 <button
                   type="button"
@@ -1513,8 +2294,14 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
                   disabled={isGeneratingPdf}
                   className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold hover:bg-blue-500 flex items-center gap-1.5 cursor-pointer shadow-md shadow-blue-500/20 disabled:opacity-50 transition-colors"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{isGeneratingPdf ? 'Generating...' : 'Download Invoice PDF'}</span>
+                  {isAndroidPOS ? <Share2 className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+                  <span>
+                    {isGeneratingPdf
+                      ? 'Generating...'
+                      : isAndroidPOS
+                      ? 'Save / Share PDF'
+                      : 'Download Invoice PDF'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1616,6 +2403,68 @@ export const CounterSaleView: React.FC<CounterSaleViewProps> = ({
           </div>
         </div>
       </Modal>
+
+      {/* BARCODE CAMERA SCANNER MODAL */}
+      <BarcodeScanner
+        isOpen={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onScanBarcode={handleBarcodeLookup}
+        onRegisterUnknownBarcode={(code) => setQuickRegisterBarcode(code)}
+        onFallbackManualSearch={() => {
+          setScannerOpen(false);
+          setBrowseProductsOpen(true);
+        }}
+      />
+
+      {/* BROWSE INVENTORY PRODUCTS MODAL */}
+      <PosBrowseProductsModal
+        isOpen={browseProductsOpen}
+        onClose={() => setBrowseProductsOpen(false)}
+        products={products}
+        onSelectProduct={async (product, qty) => {
+          await handleSelectProduct(product, qty);
+        }}
+      />
+
+      {/* CONNECT PHONE SCANNER MODAL */}
+      <ConnectPhoneScannerModal
+        isOpen={phoneScannerModalOpen}
+        onClose={() => setPhoneScannerModalOpen(false)}
+        session={phoneSession}
+        status={phoneSessionStatus}
+        syncHealth={phoneSyncHealth}
+        connectedDevice={phoneConnectedDevice}
+        scannedCount={phoneScannedCount}
+        lastScannedBarcode={phoneLastBarcode}
+        isCreating={isCreatingPhoneSession}
+        errorMessage={phoneScannerError}
+        onStartNewSession={handleStartPhoneScannerSession}
+        onDisconnect={handleDisconnectPhoneScanner}
+      />
+
+      {/* PAIR ANDROID PHONE TO DESKTOP POS MODAL */}
+      <PairToDesktopModal
+        isOpen={pairToDesktopOpen}
+        onClose={() => setPairToDesktopOpen(false)}
+      />
+
+      {/* MANUAL PRODUCT REGISTRATION MODAL (PRE-FILLED WITH UNKNOWN BARCODE) */}
+      <QuickAddProductModal
+        isOpen={quickRegisterBarcode !== null}
+        onClose={() => setQuickRegisterBarcode(null)}
+        initialBarcode={quickRegisterBarcode || ''}
+        allowInitialStock={true}
+        subtitle="Register scanned barcode product in current workspace catalog."
+        onSuccess={async (newProduct) => {
+          setProducts((prev) => [newProduct, ...prev]);
+          setUnknownBarcodePrompt(null);
+          if (getProductStock(newProduct) > 0) {
+            await handleSelectProduct(newProduct);
+          } else {
+            showToast(`"${newProduct.name}" registered with 0 stock. Receive stock before billing.`, 'info');
+          }
+        }}
+      />
     </>
   );
 };

@@ -165,9 +165,9 @@ export const Header: React.FC<HeaderProps> = ({
   const currentTabInfo = tabTitles[activeTab] || { title: 'Overview', desc: 'VISTAAR — Run Better. Grow Wider.' };
 
   return (
-    <header className="hidden lg:flex h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800/80 px-3 sm:px-4 lg:px-6 2xl:px-8 items-center justify-between sticky top-0 z-20 shadow-xs no-print transition-colors duration-200">
+    <header className="hidden lg:flex h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800/80 px-3 sm:px-4 lg:px-6 2xl:px-8 items-center justify-between gap-2.5 lg:gap-3 sticky top-0 z-20 shadow-xs no-print transition-colors duration-200">
       {/* 1. Left Hierarchy: [Sidebar Toggle] + [VISTAAR Brand when collapsed] + [Search Bar] */}
-      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-shrink">
+      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 2xl:flex-initial">
         {onToggleSidebar && (
           <button
             type="button"
@@ -192,8 +192,8 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         )}
 
-        {/* Global Search Bar — Responsive width with sensible min/max constraints */}
-        <div className="w-48 sm:w-56 md:w-64 lg:w-72 xl:w-80 min-w-[180px] max-w-[320px] 2xl:max-w-[360px] flex-shrink">
+        {/* Global Search Bar — Responsive width, bounded within parent so it never overlaps right controls */}
+        <div className="flex-1 min-w-0 max-w-[280px] xl:max-w-[320px] 2xl:w-80 2xl:max-w-[360px]">
           <GlobalSearch setActiveTab={setActiveTab} />
         </div>
       </div>
@@ -386,7 +386,7 @@ export const Header: React.FC<HeaderProps> = ({
             title={`Account: ${user?.name || (user?.role === 'employee' ? 'Employee' : 'Owner')}`}
           >
             <UserAvatar name={user?.name} avatarUrl={user?.avatarUrl} size="sm" className="shrink-0" />
-            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate max-w-[85px] sm:max-w-[110px] xl:max-w-[140px] shrink-0">
+            <span className="hidden xl:inline text-xs font-semibold text-slate-800 dark:text-slate-200 truncate max-w-[120px] 2xl:max-w-[140px] shrink-0">
               {user?.name || (user?.role === 'employee' ? 'Employee' : 'Owner')}
             </span>
           </button>

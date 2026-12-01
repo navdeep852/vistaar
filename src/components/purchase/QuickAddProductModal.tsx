@@ -1,13 +1,17 @@
 import React, { useState, useEffect } from 'react';
-import { X, Package, Plus, AlertCircle } from 'lucide-react';
+import { X, Package, Plus, AlertCircle, Barcode } from 'lucide-react';
 import { Product } from '../../types';
 import { productService } from '../../services/supabase';
 import { showToast } from '../Toast';
+import { normalizeBarcode, validateBarcode } from '../../lib/barcodeUtils';
 
 interface QuickAddProductModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialName?: string;
+  initialBarcode?: string;
+  allowInitialStock?: boolean;
+  subtitle?: string;
   onSuccess: (newProduct: Product) => void;
 }
 
@@ -15,6 +19,9 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
   isOpen,
   onClose,
   initialName = '',
+  initialBarcode = '',
+  allowInitialStock = false,
+  subtitle = 'Create item in catalogue and attach.',
   onSuccess,
 }) => {
   const [loading, setLoading] = useState(false);
@@ -22,9 +29,11 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
 
   const [name, setName] = useState('');
   const [partNumber, setPartNumber] = useState('');
+  const [barcode, setBarcode] = useState('');
   const [unit, setUnit] = useState('Piece');
   const [buyPrice, setBuyPrice] = useState('');
   const [sellingPrice, setSellingPrice] = useState('');
+  const [initialStock, setInitialStock] = useState('0');
   const [gstRate, setGstRate] = useState('18');
   const [category, setCategory] = useState('General');
 
@@ -32,14 +41,16 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
     if (isOpen) {
       setName(initialName);
       setPartNumber('');
+      setBarcode(normalizeBarcode(initialBarcode));
       setUnit('Piece');
       setBuyPrice('');
       setSellingPrice('');
+      setInitialStock(allowInitialStock ? '1' : '0');
       setGstRate('18');
       setCategory('General');
       setErrorMsg(null);
     }
-  }, [isOpen, initialName]);
+  }, [isOpen, initialName, initialBarcode, allowInitialStock]);
 
   if (!isOpen) return null;
 
@@ -59,8 +70,15 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
       return;
     }
 
+    const barcodeCheck = validateBarcode(barcode);
+    if (!barcodeCheck.valid) {
+      setErrorMsg(barcodeCheck.error || 'Invalid barcode number.');
+      return;
+    }
+
     const parsedSellPrice = sellingPrice ? parseFloat(sellingPrice) : parsedBuyPrice;
     const parsedGstRate = parseFloat(gstRate) || 18;
+    const parsedInitialStock = allowInitialStock ? Math.max(0, parseInt(initialStock, 10) || 0) : 0;
 
     setLoading(true);
     try {
@@ -70,11 +88,12 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
         partNumber: partNumber.trim() || undefined,
         productCode: partNumber.trim() || undefined,
         sku: partNumber.trim() || `SKU-${Date.now().toString().slice(-6)}`,
+        barcode: barcodeCheck.normalized || undefined,
         category: category,
         unit: unit,
         buyPrice: parsedBuyPrice,
         sellingPrice: parsedSellPrice,
-        currentStock: 0, // Freshly created product starts with 0 stock in catalogue
+        currentStock: parsedInitialStock,
         minimumStock: 5,
         gstRate: parsedGstRate,
         taxPercent: parsedGstRate,
@@ -86,7 +105,7 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
         return;
       }
 
-      showToast(`Product "${res.product.name}" created and added to PO!`, 'success');
+      showToast(`Product "${res.product.name}" created!`, 'success');
       onSuccess(res.product);
       onClose();
     } catch (err: any) {
@@ -108,7 +127,7 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
             </div>
             <div>
               <h3 className="text-base font-bold text-slate-900 dark:text-white">Quick Add New Product</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Create item in catalogue and attach to PO.</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{subtitle}</p>
             </div>
           </div>
 
@@ -168,6 +187,40 @@ export const QuickAddProductModal: React.FC<QuickAddProductModalProps> = ({
                 <option value="Set">Set</option>
               </select>
             </div>
+          </div>
+
+          <div className={allowInitialStock ? 'grid grid-cols-2 gap-3' : ''}>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Barcode Number</label>
+              <div className="relative">
+                <Barcode className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={barcode}
+                  onChange={(e) => setBarcode(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.preventDefault();
+                  }}
+                  placeholder="Optional barcode"
+                  maxLength={100}
+                  className="w-full pl-8 pr-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-mono font-medium text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {allowInitialStock && (
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Opening Stock</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={initialStock}
+                  onChange={(e) => setInitialStock(e.target.value)}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-3 gap-3">

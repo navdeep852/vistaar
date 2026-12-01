@@ -19,7 +19,10 @@ export interface QuantityInputProps {
   autoFocus?: boolean;
   onEnter?: () => void;
   onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  allowDecimal?: boolean;
 }
+
+const roundQty = (n: number): number => Math.round(n * 10000) / 10000;
 
 export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
   value,
@@ -39,7 +42,11 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
   autoFocus = false,
   onEnter,
   onKeyDown,
+  allowDecimal = false,
 }, ref) => {
+  const isDecimalAllowed = allowDecimal || (step > 0 && step < 1);
+  const parseNum = (str: string): number => (isDecimalAllowed ? parseFloat(str) : parseInt(str, 10));
+
   const [draft, setDraft] = useState<string>(() => (value !== undefined && value !== null ? String(value) : '1'));
   const internalInputRef = useRef<HTMLInputElement>(null);
 
@@ -48,16 +55,22 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
   // Sync draft state when external value changes and input is not actively being edited to something different
   useEffect(() => {
     if (value !== undefined && value !== null) {
-      const numDraft = parseInt(draft, 10);
-      if (numDraft !== value) {
+      if (isDecimalAllowed && (draft.endsWith('.') || draft === '0.' || /\.\d*0$/.test(draft))) {
+        const parsedCurrent = parseNum(draft);
+        if (!isNaN(parsedCurrent) && roundQty(parsedCurrent) === roundQty(value)) {
+          return;
+        }
+      }
+      const numDraft = parseNum(draft);
+      if (isNaN(numDraft) || roundQty(numDraft) !== roundQty(value)) {
         setDraft(String(value));
       }
     }
-  }, [value]);
+  }, [value, isDecimalAllowed]);
 
   const commitValue = (valStr: string) => {
-    let num = parseInt(valStr, 10);
-    if (isNaN(num)) {
+    let num = parseNum(valStr);
+    if (isNaN(num) || num < 0) {
       num = min ?? 1;
     }
     if (min !== undefined && num < min) {
@@ -65,6 +78,9 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
     }
     if (max !== undefined && num > max) {
       num = max;
+    }
+    if (isDecimalAllowed) {
+      num = roundQty(num);
     }
 
     setDraft(String(num));
@@ -102,13 +118,13 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextVal = e.target.value;
-    // Allow empty string or non-negative digits only
-    if (/^\d*$/.test(nextVal)) {
+    const regex = isDecimalAllowed ? /^\d*(\.\d*)?$/ : /^\d*$/;
+    if (regex.test(nextVal)) {
       setDraft(nextVal);
-      if (nextVal !== '') {
-        const parsed = parseInt(nextVal, 10);
+      if (nextVal !== '' && nextVal !== '.') {
+        const parsed = parseNum(nextVal);
         if (!isNaN(parsed) && parsed > 0) {
-          onChange(parsed);
+          onChange(isDecimalAllowed ? roundQty(parsed) : parsed);
         }
       }
     }
@@ -116,9 +132,9 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
 
   const handleIncrement = () => {
     if (disabled) return;
-    const current = parseInt(draft, 10);
+    const current = parseNum(draft);
     const base = isNaN(current) ? (min ?? 1) : current;
-    let next = base + step;
+    let next = isDecimalAllowed ? roundQty(base + step) : base + step;
     if (max !== undefined && next > max) {
       next = max;
     }
@@ -131,9 +147,9 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
 
   const handleDecrement = () => {
     if (disabled) return;
-    const current = parseInt(draft, 10);
+    const current = parseNum(draft);
     const base = isNaN(current) ? (min ?? 1) : current;
-    let next = base - step;
+    let next = isDecimalAllowed ? roundQty(base - step) : base - step;
     if (min !== undefined && next < min) {
       next = min;
     }
@@ -145,7 +161,7 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
   };
 
   // Determine boundary disable states
-  const parsedDraft = parseInt(draft, 10);
+  const parsedDraft = parseNum(draft);
   const effectiveVal = isNaN(parsedDraft) ? (value ?? (min ?? 1)) : parsedDraft;
   const isMinusDisabled = disabled || (min !== undefined && effectiveVal <= min);
   const isPlusDisabled = disabled || (max !== undefined && effectiveVal >= max);
@@ -197,8 +213,8 @@ export const QuantityInput = forwardRef<HTMLInputElement, QuantityInputProps>(({
         id={id}
         name={name}
         type="text"
-        inputMode="numeric"
-        pattern="[0-9]*"
+        inputMode={isDecimalAllowed ? 'decimal' : 'numeric'}
+        pattern={isDecimalAllowed ? '[0-9]*\\.?[0-9]*' : '[0-9]*'}
         required={required}
         disabled={disabled}
         autoFocus={autoFocus}

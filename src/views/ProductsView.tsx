@@ -49,6 +49,12 @@ import { ScrollableTable } from '../components/ScrollableTable';
 import { useBranch } from '../context/BranchContext';
 import { ProductStockReceiptModal } from '../components/ProductStockReceiptModal';
 import { SearchableProductSelect } from '../components/SearchableProductSelect';
+import {
+  normalizeBarcode,
+  normalizeBarcodeKey,
+  validateBarcode,
+  findDuplicateBarcodeProduct,
+} from '../lib/barcodeUtils';
 
 interface ProductsViewProps {
   initialOpenCreate?: boolean;
@@ -135,6 +141,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   // Form State: Add Product
   const [addName, setAddName] = useState('');
   const [addPartNo, setAddPartNo] = useState('');
+  const [addBarcode, setAddBarcode] = useState('');
   const [addCategory, setAddCategory] = useState('');
   const [addBrand, setAddBrand] = useState('');
   const [addUnit, setAddUnit] = useState('Piece');
@@ -258,18 +265,19 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
       const matchPartNo = (p.partNumber || '').toLowerCase().includes(q);
       const matchCode = (p.productCode || '').toLowerCase().includes(q);
       const matchSku = p.sku.toLowerCase().includes(q);
+      const matchBarcode = (p.barcode || '').toLowerCase().includes(q);
       const matchBrand = (p.brand || '').toLowerCase().includes(q);
       const matchHsn = (p.hsnSac || '').toLowerCase().includes(q);
       const matchLoc = (p.location || '').toLowerCase().includes(q);
-      if (!matchName && !matchPartNo && !matchCode && !matchSku && !matchBrand && !matchHsn && !matchLoc) return false;
+      if (!matchName && !matchPartNo && !matchCode && !matchSku && !matchBarcode && !matchBrand && !matchHsn && !matchLoc) return false;
     }
     return true;
   }).sort((a: Product, b: Product) => {
-    // Exact Part Number match priority
+    // Exact Part Number or Barcode match priority
     if (search.trim()) {
       const q = search.toLowerCase().trim();
-      const aExact = (a.partNumber || a.productCode || a.sku).toLowerCase() === q;
-      const bExact = (b.partNumber || b.productCode || b.sku).toLowerCase() === q;
+      const aExact = (a.partNumber || a.productCode || a.sku).toLowerCase() === q || normalizeBarcodeKey(a.barcode) === q;
+      const bExact = (b.partNumber || b.productCode || b.sku).toLowerCase() === q || normalizeBarcodeKey(b.barcode) === q;
       if (aExact && !bExact) return -1;
       if (!aExact && bExact) return 1;
     }
@@ -300,6 +308,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     setActiveProductId('');
     setAddName('');
     setAddPartNo('');
+    setAddBarcode('');
     setAddCategory(categories.length > 0 ? categories[0].name : 'General');
     setAddBrand('');
     setAddUnit('Piece');
@@ -323,6 +332,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     setActiveProductId(prod.id);
     setAddName(prod.productName || prod.name || '');
     setAddPartNo(prod.partNumber || prod.productCode || prod.sku || '');
+    setAddBarcode(prod.barcode || '');
     setAddCategory(prod.category || 'General');
     setAddBrand(prod.brand || '');
     setAddUnit(COMMON_UNITS.includes(prod.unit) ? prod.unit : 'Custom');
@@ -368,6 +378,22 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     }
 
     const finalUnit = addUnit === 'Custom' ? (customUnitInput.trim() || 'Pcs') : addUnit;
+    const barcodeValidation = validateBarcode(addBarcode);
+    if (!barcodeValidation.valid) {
+      showToast(barcodeValidation.error || 'Invalid barcode number.', 'error');
+      return;
+    }
+    const normalizedBarcode = barcodeValidation.normalized;
+    if (normalizedBarcode) {
+      const duplicateProduct = findDuplicateBarcodeProduct(products, normalizedBarcode, activeProductId || undefined);
+      if (duplicateProduct) {
+        showToast(
+          `Duplicate Barcode: "${duplicateProduct.productName || duplicateProduct.name}" already uses barcode "${normalizedBarcode}".`,
+          'error'
+        );
+        return;
+      }
+    }
 
     try {
       if (activeProductId) {
@@ -376,6 +402,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           partNumber: addPartNo.trim() || undefined,
           productCode: addPartNo.trim() || undefined,
           sku: addPartNo.trim() || undefined,
+          barcode: normalizedBarcode ? normalizedBarcode : (null as any),
           category: addCategory,
           brand: addBrand,
           unit: finalUnit,
@@ -402,6 +429,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           partNumber: addPartNo.trim() || undefined,
           productCode: addPartNo.trim() || undefined,
           sku: addPartNo.trim() || undefined,
+          barcode: normalizedBarcode || undefined,
           category: addCategory,
           brand: addBrand,
           unit: finalUnit,
@@ -1223,7 +1251,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by Part Number, Product Name, HSN/SAC, Location / Rack No. or SKU..."
+              placeholder="Search by Part Number, Barcode, Product Name, HSN/SAC, Location / Rack No. or SKU..."
               className="w-full pl-10 pr-9 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
             />
             {search && (
@@ -1404,7 +1432,13 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                               {p.brand && <span className="text-[10px] text-slate-400 dark:text-slate-500 font-normal block">{p.brand}</span>}
                             </td>
                             <td className="p-4 min-w-[150px] font-mono font-bold text-blue-600 dark:text-blue-400 whitespace-nowrap">
-                              {p.partNumber || p.productCode || p.sku}
+                              <span>{p.partNumber || p.productCode || p.sku}</span>
+                              {p.barcode && (
+                                <span className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-mono font-semibold border border-slate-200 dark:border-slate-700 block w-fit">
+                                  <Barcode className="w-3 h-3 text-slate-500 shrink-0" />
+                                  {p.barcode}
+                                </span>
+                              )}
                             </td>
                             <td className="p-4 min-w-[110px] font-mono font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
                               {p.hsnSac || '—'}
@@ -1513,6 +1547,12 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                           <p className="text-xs font-mono font-bold text-blue-600 dark:text-blue-400 mt-0.5">
                             Part #: {p.partNumber || p.productCode || p.sku}
                           </p>
+                          {p.barcode && (
+                            <p className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-mono font-semibold border border-slate-200 dark:border-slate-700">
+                              <Barcode className="w-3 h-3 text-slate-500 shrink-0" />
+                              <span>{p.barcode}</span>
+                            </p>
+                          )}
                           <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                             <span>HSN: <strong className="text-slate-700 dark:text-slate-200 font-mono">{p.hsnSac || '—'}</strong></span>
                             <span>•</span>
@@ -1786,6 +1826,48 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                   placeholder="e.g. 10009106A"
                   className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-blue-600 dark:text-blue-400 focus:outline-none focus:border-blue-500"
                 />
+              </div>
+
+              {/* Barcode Number */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase mb-1">
+                  Barcode Number <span className="text-slate-400 font-normal lowercase">(optional)</span>
+                </label>
+                <div className="relative">
+                  <Barcode className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={addBarcode}
+                    onChange={(e) => setAddBarcode(e.target.value)}
+                    onBlur={(e) => setAddBarcode(normalizeBarcode(e.target.value))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        setAddBarcode(normalizeBarcode((e.target as HTMLInputElement).value));
+                      }
+                    }}
+                    placeholder="e.g. 8901234567890"
+                    maxLength={100}
+                    className="w-full pl-9 pr-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                {(() => {
+                  const dup = addBarcode.trim()
+                    ? findDuplicateBarcodeProduct(products, addBarcode, activeProductId || undefined)
+                    : undefined;
+                  if (dup) {
+                    return (
+                      <span className="text-[10px] text-rose-600 dark:text-rose-400 font-semibold mt-1 block">
+                        Already assigned to "{dup.productName || dup.name}"
+                      </span>
+                    );
+                  }
+                  return (
+                    <span className="text-[10px] text-slate-400 dark:text-slate-500 mt-1 block">
+                      Supports EAN-13, EAN-8, UPC, Code 128, or QR (scan or type)
+                    </span>
+                  );
+                })()}
               </div>
 
               {/* Category */}
@@ -2182,6 +2264,12 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                         <span className="text-[10px] text-amber-400 font-mono font-black uppercase px-2 py-0.5 bg-amber-400/10 rounded-md border border-amber-400/20">
                           Part #: {p.partNumber || p.productCode || p.sku}
                         </span>
+                        {p.barcode && (
+                          <span className="text-[10px] text-emerald-300 font-mono font-bold px-2 py-0.5 bg-emerald-950/60 rounded-md border border-emerald-800/60 inline-flex items-center gap-1">
+                            <Barcode className="w-3 h-3" />
+                            <span>Barcode: {p.barcode}</span>
+                          </span>
+                        )}
                         {p.hsnSac && (
                           <span className="text-[10px] text-slate-300 font-mono px-2 py-0.5 bg-slate-800 rounded-md border border-slate-700">
                             HSN: {p.hsnSac}

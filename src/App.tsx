@@ -44,6 +44,7 @@ const OffersView = lazyWithRetry(() => import('./views/OffersView').then((m) => 
 const ReportsView = lazyWithRetry(() => import('./views/ReportsView').then((m) => ({ default: m.ReportsView })), 'Reports');
 const SettingsView = lazyWithRetry(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })), 'Settings');
 const SalaryPayrollView = lazyWithRetry(() => import('./views/SalaryPayrollView').then((m) => ({ default: m.SalaryPayrollView })), 'Payroll');
+const MobileRemoteScannerView = lazyWithRetry(() => import('./views/MobileRemoteScannerView').then((m) => ({ default: m.MobileRemoteScannerView })), 'Phone Scanner');
 
 // Public Marketing & Solutions Views
 const PublicHomeView = lazyWithRetry(() => import('./views/public/PublicHomeView').then((m) => ({ default: m.PublicHomeView })), 'Public Home');
@@ -276,6 +277,15 @@ function MainAppContent() {
       });
     }
   }, [authStatus]);
+
+  // Unauthenticated remote smartphone scanner route (/scan?session=...&token=...)
+  if (currentPublicPath === '/scan') {
+    return (
+      <React.Suspense fallback={<LoadingFallback />}>
+        <MobileRemoteScannerView />
+      </React.Suspense>
+    );
+  }
 
   if (authStatus === 'loading') {
     return (
