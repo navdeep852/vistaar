@@ -371,7 +371,8 @@ BEGIN
                 v_cur_stock := NULL;
             END;
 
-            IF v_branch_id IS NOT NULL THEN
+            IF v_branch_id IS NOT NULL AND to_regclass('public.branch_inventory') IS NOT NULL THEN
+                v_branch_stock := NULL;
                 SELECT current_stock INTO v_branch_stock
                 FROM public.branch_inventory
                 WHERE workspace_id = v_workspace_id

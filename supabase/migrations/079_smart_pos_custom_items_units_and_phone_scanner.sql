@@ -16,12 +16,21 @@ BEGIN;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- -----------------------------------------------------------------------------
--- 1. COUNTER SALE & ITEM SCHEMA EXTENSIONS (NON-DESTRUCTIVE)
+-- 1. COUNTER SALE & ITEM SCHEMA EXTENSIONS (NON-DESTRUCTIVE & SELF-CONTAINED)
 -- -----------------------------------------------------------------------------
 ALTER TABLE public.counter_sales
+    ADD COLUMN IF NOT EXISTS branch_id UUID,
+    ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50) DEFAULT 'Cash',
+    ADD COLUMN IF NOT EXISTS amount_received NUMERIC(15,2),
+    ADD COLUMN IF NOT EXISTS balance_amount NUMERIC(15,2) DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS cash_amount NUMERIC(15,2) DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS upi_amount NUMERIC(15,2) DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS payment_reference VARCHAR(100),
+    ADD COLUMN IF NOT EXISTS payment_notes TEXT,
     ADD COLUMN IF NOT EXISTS tax_amount NUMERIC(15,2) NOT NULL DEFAULT 0;
 
 ALTER TABLE public.counter_sale_items
+    ADD COLUMN IF NOT EXISTS branch_id UUID,
     ADD COLUMN IF NOT EXISTS item_type VARCHAR(20) NOT NULL DEFAULT 'product',
     ADD COLUMN IF NOT EXISTS unit VARCHAR(50) NOT NULL DEFAULT 'Piece',
     ADD COLUMN IF NOT EXISTS discount_amount NUMERIC(15,2) NOT NULL DEFAULT 0,
@@ -31,6 +40,45 @@ ALTER TABLE public.counter_sale_items
     ADD COLUMN IF NOT EXISTS buy_price_snapshot NUMERIC(15,2) NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS product_name VARCHAR(255),
     ADD COLUMN IF NOT EXISTS part_number VARCHAR(100);
+
+ALTER TABLE IF EXISTS public.stock_movements
+    ADD COLUMN IF NOT EXISTS branch_id UUID;
+
+ALTER TABLE IF EXISTS public.daybook_transactions
+    ADD COLUMN IF NOT EXISTS branch_id UUID,
+    ADD COLUMN IF NOT EXISTS total_amount NUMERIC(15,2) DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS remaining_amount NUMERIC(15,2) DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS payment_status VARCHAR(50) DEFAULT 'UNPAID';
+
+CREATE TABLE IF NOT EXISTS public.idempotency_keys (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    idempotency_key VARCHAR(255) NOT NULL,
+    operation_type VARCHAR(100) NOT NULL,
+    resource_id UUID,
+    response_payload JSONB NOT NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'COMPLETED',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT unique_workspace_idempotency_key UNIQUE (workspace_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS public.cashbook_entries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    branch_id UUID,
+    entry_number VARCHAR(100),
+    transaction_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    source_type VARCHAR(50) NOT NULL,
+    source_id UUID,
+    reference_number VARCHAR(100),
+    direction VARCHAR(10) NOT NULL,
+    amount NUMERIC(15,2) NOT NULL CHECK (amount >= 0),
+    payment_method VARCHAR(50) NOT NULL DEFAULT 'Cash',
+    party_name VARCHAR(255),
+    description TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 ALTER TABLE public.counter_sale_items
     ALTER COLUMN product_id DROP NOT NULL;
@@ -266,7 +314,8 @@ BEGIN
                     v_cur_stock := NULL;
                 END;
 
-                IF v_branch_id IS NOT NULL THEN
+                IF v_branch_id IS NOT NULL AND to_regclass('public.branch_inventory') IS NOT NULL THEN
+                    v_branch_stock := NULL;
                     SELECT current_stock INTO v_branch_stock
                     FROM public.branch_inventory
                     WHERE workspace_id = v_workspace_id
@@ -518,7 +567,7 @@ $$;
 CREATE TABLE IF NOT EXISTS public.pos_scanner_sessions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     workspace_id UUID NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
-    branch_id UUID REFERENCES public.branches(id) ON DELETE SET NULL,
+    branch_id UUID,
     created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
     token_hash TEXT NOT NULL,
     status VARCHAR(32) NOT NULL DEFAULT 'waiting'
@@ -586,13 +635,13 @@ ALTER TABLE public.pos_scanner_events REPLICA IDENTITY FULL;
 DO $$
 BEGIN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.pos_scanner_sessions;
-EXCEPTION WHEN duplicate_object THEN NULL;
+EXCEPTION WHEN OTHERS THEN NULL;
 END $$;
 
 DO $$
 BEGIN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.pos_scanner_events;
-EXCEPTION WHEN duplicate_object THEN NULL;
+EXCEPTION WHEN OTHERS THEN NULL;
 END $$;
 
 -- Desktop creates a temporary, hashed pairing session (returns plaintext token once to display as QR)
