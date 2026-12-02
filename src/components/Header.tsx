@@ -429,7 +429,7 @@ export const Header: React.FC<HeaderProps> = ({
                 onClick={async () => {
                   setUserMenuOpen(false);
                   if (currentPlatform.isDesktop || currentPlatform.isNativeMobile) {
-                    await shareService.openExternalUrl('https://vistaar.grovyx.com');
+                    await shareService.openExternalUrl('https://www.vistaarone.com');
                   } else {
                     navigateTo('/');
                   }

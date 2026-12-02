@@ -1,8 +1,8 @@
 ﻿# VISTAAR Official Release Checksums
-# Generated: 2026-12-01 22:38:14
+# Generated: 2026-12-02 22:23:38
 # Platform: Windows x64 Desktop & Android Mobile
 
-923623eb3150af5fcda6bcf465777d82738986811c874c3fe5a56af102c5fc44  VISTAAR-Setup.exe
-923623eb3150af5fcda6bcf465777d82738986811c874c3fe5a56af102c5fc44  VISTAAR_1.0.1_x64-setup.exe
-a17f49f0a3ffd7b2d622b861c947b0a86565b3290ebbe7121bf7d922d8be9a26  VISTAAR-Android-Latest.apk
-a17f49f0a3ffd7b2d622b861c947b0a86565b3290ebbe7121bf7d922d8be9a26  VISTAAR_1.0.1_mobile-debug.apk
+9a80b595e138cd170f7fcfb8319baadf9bd0d66fc3bc33ad91433dabf6ac7602  VISTAAR-Setup.exe
+9a80b595e138cd170f7fcfb8319baadf9bd0d66fc3bc33ad91433dabf6ac7602  VISTAAR_1.0.1_x64-setup.exe
+d3a2ebef54ea7c29761676e3178002abf24c9dbb1fbfcf240316011c3ae780a3  VISTAAR-Android-Latest.apk
+d3a2ebef54ea7c29761676e3178002abf24c9dbb1fbfcf240316011c3ae780a3  VISTAAR_1.0.1_mobile-debug.apk

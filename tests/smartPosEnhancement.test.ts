@@ -182,14 +182,33 @@ describe('VISTAAR Smart POS — Custom Items, Price Override & Financial Totals'
 });
 
 describe('VISTAAR Smart POS — Phone Scanner Pairing & Migration Security', () => {
-  it('8. Builds public internet URL on Tauri desktop and parses pairing parameters safely', () => {
-    assert.equal(resolvePublicScannerOrigin('http://tauri.localhost'), 'https://vistaar.grovyx.com');
-    assert.equal(resolvePublicScannerOrigin('https://vistaar.grovyx.com'), 'https://vistaar.grovyx.com');
+  it('8. Builds canonical production URL on Tauri/Capacitor while keeping dev and preview origins configurable', () => {
+    assert.equal(resolvePublicScannerOrigin('http://tauri.localhost'), 'https://www.vistaarone.com');
+    assert.equal(resolvePublicScannerOrigin('https://www.vistaarone.com'), 'https://www.vistaarone.com');
+    assert.equal(resolvePublicScannerOrigin('https://vistaarone.com'), 'https://www.vistaarone.com');
+    assert.equal(resolvePublicScannerOrigin('http://localhost:3000'), 'http://localhost:3000');
+    assert.equal(
+      resolvePublicScannerOrigin('https://vistaar-preview-123.vercel.app'),
+      'https://vistaar-preview-123.vercel.app'
+    );
+    assert.equal(
+      resolvePublicScannerOrigin('https://localhost', undefined, undefined, true),
+      'https://www.vistaarone.com'
+    );
+    assert.equal(
+      resolvePublicScannerOrigin('http://tauri.localhost', 'https://staging.vistaarone.com'),
+      'https://staging.vistaarone.com'
+    );
 
     const url = buildScannerPairingUrl('sess-123', 'tok_abc_999', {
       currentOrigin: 'http://tauri.localhost',
     });
-    assert.equal(url, 'https://vistaar.grovyx.com/scan?session=sess-123&token=tok_abc_999');
+    assert.equal(url, 'https://www.vistaarone.com/scan?session=sess-123&token=tok_abc_999');
+
+    const localDevUrl = buildScannerPairingUrl('sess-123', 'tok_abc_999', {
+      currentOrigin: 'http://localhost:3000',
+    });
+    assert.equal(localDevUrl, 'http://localhost:3000/scan?session=sess-123&token=tok_abc_999');
 
     const parsed = parseScannerPairingParams('?session=sess-123&token=tok_abc_999');
     assert.deepEqual(parsed, { sessionId: 'sess-123', token: 'tok_abc_999' });
@@ -221,7 +240,7 @@ describe('VISTAAR Smart POS — Phone Scanner Pairing & Migration Security', () 
 
   it('10. Extracts pairing parameters safely from full scanned QR URLs and rejects invalid payloads', () => {
     const valid = parsePairingUrlFromQrText(
-      'https://vistaar.grovyx.com/scan?session=sess-abc&token=tok_xyz'
+      'https://www.vistaarone.com/scan?session=sess-abc&token=tok_xyz'
     );
     assert.deepEqual(valid, { sessionId: 'sess-abc', token: 'tok_xyz' });
     assert.equal(parsePairingUrlFromQrText('https://example.com/other'), null);

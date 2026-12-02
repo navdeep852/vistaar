@@ -10,20 +10,30 @@ export interface PairingUrlParams {
   token: string;
 }
 
-const DEFAULT_PUBLIC_APP_ORIGIN = 'https://vistaar.grovyx.com';
+const DEFAULT_PUBLIC_APP_ORIGIN = 'https://www.vistaarone.com';
+
+function canonicalizePublicOrigin(origin: string): string {
+  const cleaned = origin.trim().replace(/\/+$/, '');
+  if (/^https?:\/\/(?:www\.)?vistaarone\.com$/i.test(cleaned)) {
+    return DEFAULT_PUBLIC_APP_ORIGIN;
+  }
+  return cleaned;
+}
 
 export function resolvePublicScannerOrigin(
   currentOrigin?: string,
   envPublicUrl?: string,
-  customBaseUrl?: string
+  customBaseUrl?: string,
+  isNativeContainer?: boolean
 ): string {
   const custom = String(customBaseUrl || '').trim().replace(/\/+$/, '');
   if (custom && /^https?:\/\//i.test(custom)) {
-    return custom;
+    return canonicalizePublicOrigin(custom);
   }
 
   const origin = String(currentOrigin || '').trim().replace(/\/+$/, '');
   const isLocalTauriOrCapacitor =
+    Boolean(isNativeContainer) ||
     !origin ||
     origin.includes('tauri.localhost') ||
     origin.startsWith('tauri://') ||
@@ -33,13 +43,13 @@ export function resolvePublicScannerOrigin(
   if (!isLocalTauriOrCapacitor && /^https?:\/\//i.test(origin)) {
     // Prefer production public URL when origin is desktop localhost loopback unless running dev HTTP explicitly
     if (!origin.includes('localhost') && !origin.includes('127.0.0.1')) {
-      return origin;
+      return canonicalizePublicOrigin(origin);
     }
   }
 
   const envUrl = String(envPublicUrl || '').trim().replace(/\/+$/, '');
   if (envUrl && /^https?:\/\//i.test(envUrl)) {
-    return envUrl;
+    return canonicalizePublicOrigin(envUrl);
   }
 
   if (origin && (origin.includes('localhost') || origin.includes('127.0.0.1')) && !isLocalTauriOrCapacitor) {
@@ -56,12 +66,17 @@ export function buildScannerPairingUrl(
     currentOrigin?: string;
     envPublicUrl?: string;
     customBaseUrl?: string;
+    isNativeContainer?: boolean;
   }
 ): string {
+  const detectedNative =
+    typeof window !== 'undefined' &&
+    Boolean((window as any)?.Capacitor?.isNativePlatform?.());
   const baseOrigin = resolvePublicScannerOrigin(
     options?.currentOrigin ?? (typeof window !== 'undefined' ? window.location.origin : ''),
     options?.envPublicUrl,
-    options?.customBaseUrl
+    options?.customBaseUrl,
+    options?.isNativeContainer ?? detectedNative
   );
   const sid = encodeURIComponent(String(sessionId || '').trim());
   const tok = encodeURIComponent(String(token || '').trim());

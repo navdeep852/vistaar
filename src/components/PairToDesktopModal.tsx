@@ -110,7 +110,7 @@ export const PairToDesktopModal: React.FC<PairToDesktopModalProps> = ({ isOpen, 
                   type="text"
                   value={manualUrl}
                   onChange={(e) => setManualUrl(e.target.value)}
-                  placeholder="https://vistaar.grovyx.com/scan?session=..."
+                  placeholder="https://www.vistaarone.com/scan?session=..."
                   className="w-full pl-9 pr-3 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
               </div>

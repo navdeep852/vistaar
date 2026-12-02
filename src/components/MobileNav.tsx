@@ -308,7 +308,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
             onClick={async () => {
               setDrawerOpen(false);
               if (currentPlatform.isDesktop || currentPlatform.isNativeMobile) {
-                await shareService.openExternalUrl('https://vistaar.grovyx.com');
+                await shareService.openExternalUrl('https://www.vistaarone.com');
               } else {
                 navigateTo('/');
               }
